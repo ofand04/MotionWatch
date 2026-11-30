@@ -83,8 +83,14 @@ class CameraMonitoringService : LifecycleService() {
             ACTION_STOP -> {
                 lifecycleScope.launch {
                     transitionMutex.withLock { stopCurrentMode() }
-                    AppGraph.monitoringStatus.value =
-                        if (recordingSavedThisSession) "Stopped · encrypted recording saved" else "Stopped"
+                    val previousStatus = AppGraph.monitoringStatus.value
+                    AppGraph.monitoringStatus.value = when {
+                        recordingSavedThisSession -> "Stopped · encrypted recording saved"
+                        previousStatus.startsWith("Recording stopped:", ignoreCase = true) -> previousStatus
+                        previousStatus.startsWith("Camera recording failed", ignoreCase = true) -> previousStatus
+                        previousStatus.contains("no recording was saved", ignoreCase = true) -> previousStatus
+                        else -> "Stopped · no encrypted recording was saved"
+                    }
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf(startId)
                 }
@@ -192,6 +198,7 @@ class CameraMonitoringService : LifecycleService() {
 
     private suspend fun runRecordingLoop(capture: VideoCapture<Recorder>, includeAudio: Boolean) {
         val coroutineContext = currentCoroutineContext()
+        var fileBeingCommitted: File? = null
         try {
             while (coroutineContext.isActive && !stopRequested) {
                 val freeBytes = android.os.StatFs(filesDir.absolutePath).availableBytes
@@ -201,6 +208,10 @@ class CameraMonitoringService : LifecycleService() {
                 }
 
                 val stagedFile = File(AppGraph.recordings.stagingDirectory, "active_${UUID.randomUUID()}.mp4")
+                check(AppGraph.recordings.stagingDirectory.exists() || AppGraph.recordings.stagingDirectory.mkdirs()) {
+                    "Cannot create private recording staging folder"
+                }
+                fileBeingCommitted = stagedFile
                 val finalized = CompletableDeferred<VideoRecordEvent.Finalize>()
                 var pending = capture.output.prepareRecording(this@CameraMonitoringService, FileOutputOptions.Builder(stagedFile).build())
                 if (
@@ -241,8 +252,16 @@ class CameraMonitoringService : LifecycleService() {
                 if (activeRecording === recording) activeRecording = null
                 val duration = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(1L)
                 if (finalizeEvent.hasError()) {
-                    stagedFile.delete()
-                    val message = "Camera recording failed (${finalizeEvent.error})"
+                    // Preserve a possibly recoverable output instead of deleting it on failure.
+                    val preserved = File(
+                        AppGraph.recordings.stagingDirectory,
+                        "failed_finalize_${duration}_${UUID.randomUUID()}.mp4"
+                    )
+                    val preservedOk = stagedFile.isFile && stagedFile.renameTo(preserved)
+                    fileBeingCommitted = null
+                    val bytes = if (preservedOk) preserved.length() else stagedFile.length()
+                    val location = if (preservedOk) preserved.name else stagedFile.name
+                    val message = "Camera recording failed (${finalizeEvent.error}); preserved $bytes bytes in private staging: $location"
                     AppGraph.monitoringStatus.value = message
                     updateNotification(message)
                     if (!stopRequested) delay(2_000L)
@@ -251,8 +270,13 @@ class CameraMonitoringService : LifecycleService() {
                         AppGraph.recordings.stagingDirectory,
                         "finalized_${duration}_${UUID.randomUUID()}.mp4"
                     )
+                    check(stagedFile.isFile && stagedFile.length() > 0L) {
+                        "CameraX finalized an empty or missing MP4 file"
+                    }
                     check(stagedFile.renameTo(finalizedFile)) { "Could not mark finalized video" }
+                    fileBeingCommitted = finalizedFile
                     val entry = AppGraph.recordings.importFinalizedFile(finalizedFile, duration)
+                    fileBeingCommitted = null
                     recordingSavedThisSession = true
                     AppGraph.recordingRevision.value += 1
                     AppGraph.monitoringStatus.value = "Encrypted recording saved · Telegram upload queued"
@@ -261,7 +285,17 @@ class CameraMonitoringService : LifecycleService() {
                 }
             }
         } catch (error: Exception) {
-            val message = "Recording stopped: ${safeMessage(error)}"
+            val pending = fileBeingCommitted
+            val preservedInfo = if (pending != null && pending.isFile && pending.length() > 0L) {
+                if (pending.name.startsWith("finalized_")) {
+                    " · recoverable source retained: ${pending.name} (${pending.length()} bytes)"
+                } else {
+                    " · incomplete source retained privately: ${pending.name} (${pending.length()} bytes)"
+                }
+            } else {
+                ""
+            }
+            val message = "Recording stopped: ${safeMessage(error)}$preservedInfo"
             AppGraph.monitoringStatus.value = message
             updateNotification(message)
         } finally {

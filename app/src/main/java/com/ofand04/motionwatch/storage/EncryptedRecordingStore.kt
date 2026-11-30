@@ -50,23 +50,39 @@ class EncryptedRecordingStore(context: Context) {
         val id = UUID.randomUUID().toString()
         val temporary = File(readyDirectory, "$id.part")
         val encrypted = File(readyDirectory, "$id.mwv")
-        var indexCommitted = false
+        var ciphertextCommitted = false
         try {
+            check(readyDirectory.exists() || readyDirectory.mkdirs()) {
+                "Cannot create private recordings folder: ${readyDirectory.absolutePath}"
+            }
             cipher.encryptFile(RECORDING_KEY_ALIAS, source, temporary, RECORDING_MAGIC)
-            if (!temporary.renameTo(encrypted)) throw IllegalStateException("Could not commit encrypted recording")
+            FileOutputStream(temporary, true).use { it.fd.sync() }
+            try {
+                Files.move(
+                    temporary.toPath(),
+                    encrypted.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(temporary.toPath(), encrypted.toPath())
+            }
+            ciphertextCommitted = true
+
             val entry = RecordingEntry(id, System.currentTimeMillis(), durationMillis, encrypted.length())
             val entries = readIndex().toMutableList()
             entries.removeAll { it.id == id }
             entries.add(entry)
             writeIndex(entries)
-            indexCommitted = true
+
+            // Remove plaintext only after ciphertext and the encrypted index are committed.
             if (!source.delete()) {
                 source.renameTo(File(stagingDirectory, "indexed_$id.pending-delete"))
             }
             entry
         } catch (error: Exception) {
             temporary.delete()
-            if (!indexCommitted) encrypted.delete()
+            // Keep committed ciphertext if index writing failed; startup recovery rebuilds the index.
+            if (!ciphertextCommitted) encrypted.delete()
             throw error
         }
     }
