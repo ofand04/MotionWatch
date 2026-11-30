@@ -13,13 +13,15 @@ android {
         applicationId = "com.ofand04.motionwatch"
         minSdk = 29
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 3
+        versionName = "0.1.2"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     buildTypes {
         debug {
+            // Keep the debug app independently installable and preserve the last
+            // known working debug package identity.
             applicationIdSuffix = ".debug"
             versionNameSuffix = "-debug"
         }
@@ -38,13 +40,14 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-
     buildFeatures {
         buildConfig = true
     }
 
     packaging {
         jniLibs {
+            // Retain the original Android Gradle Plugin packaging behavior. The
+            // previous APK installation failure was never proven to be a JNI issue.
             useLegacyPackaging = false
         }
         resources {
@@ -75,6 +78,7 @@ dependencies {
     implementation("androidx.camera:camera-camera2:$cameraXVersion")
     implementation("androidx.camera:camera-lifecycle:$cameraXVersion")
     implementation("androidx.camera:camera-video:$cameraXVersion")
+    implementation("androidx.camera:camera-view:$cameraXVersion")
 
     implementation("androidx.work:work-runtime-ktx:2.11.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")

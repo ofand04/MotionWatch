@@ -19,7 +19,12 @@ class MotionWatchApplication : Application() {
             runCatching {
                 AppGraph.recordings.recoverAfterProcessDeath()
                 AppGraph.recordingRevision.value += 1
-                AppGraph.recordings.pendingIds().forEach { UploadScheduler.enqueue(this@MotionWatchApplication, it) }
+                val telegramConfigured = AppGraph.settings.get(AppSettingsKeys.API_ID).toIntOrNull()?.let { it > 0 } == true &&
+                    AppGraph.settings.get(AppSettingsKeys.API_HASH).isNotBlank() &&
+                    runCatching { com.ofand04.motionwatch.telegram.TelegramChatId.parseChannelId(AppGraph.settings.get(AppSettingsKeys.CHANNEL_ID)) }.isSuccess
+                if (telegramConfigured) {
+                    AppGraph.recordings.pendingIds().forEach { UploadScheduler.enqueue(this@MotionWatchApplication, it) }
+                }
             }
         }
     }

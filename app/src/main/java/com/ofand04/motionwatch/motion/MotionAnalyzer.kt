@@ -19,7 +19,7 @@ import java.util.concurrent.atomic.AtomicLong
  * Pixel data is copied quickly and analyzed on a single bounded worker.
  */
 class MotionAnalyzer(
-    private val onMotion: (score: Double) -> Unit
+    private val onMotionStateChanged: (score: Double, active: Boolean) -> Unit
 ) : ImageAnalysis.Analyzer, Closeable {
     private val nativeOpenCv = runCatching { OpenCVLoader.initLocal() }.getOrDefault(false)
     private val worker = ThreadPoolExecutor(
@@ -31,7 +31,7 @@ class MotionAnalyzer(
     private var previous: ByteArray? = null
     private var previousWidth = 0
     private var previousHeight = 0
-    private var lastAlertAt = 0L
+    private val motionState = MotionStateTracker()
     private val lastSubmittedAtNanos = AtomicLong(0L)
     private val analyzedFrames = AtomicLong(0)
 
@@ -74,13 +74,10 @@ class MotionAnalyzer(
             kotlinDifference(old!!, current)
         }
 
-        // Low-resolution Y-plane threshold. Sensitivity is deliberately conservative.
-        if (changedRatio >= 0.035) {
-            val now = System.currentTimeMillis()
-            if (now - lastAlertAt >= ALERT_COOLDOWN_MS) {
-                lastAlertAt = now
-                onMotion(changedRatio)
-            }
+        // Require consecutive changed frames to start motion and a quiet interval
+        // to end it. Transitions, rather than every noisy frame, reach the service.
+        motionState.update(changedRatio, System.nanoTime() / 1_000_000L)?.let { transition ->
+            onMotionStateChanged(transition.score, transition.active)
         }
     }
 
@@ -141,13 +138,13 @@ class MotionAnalyzer(
     override fun close() {
         worker.shutdownNow()
         previous = null
+        motionState.reset()
     }
 
     fun processedFrameCount(): Long = analyzedFrames.get()
 
     companion object {
         private const val PIXEL_DIFFERENCE_THRESHOLD = 24
-        private const val ALERT_COOLDOWN_MS = 3_000L
         private const val FRAME_INTERVAL_NANOS = 125_000_000L // Target at most 8 analyzed frames/s
     }
 }

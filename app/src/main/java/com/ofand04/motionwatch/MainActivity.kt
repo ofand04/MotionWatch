@@ -23,6 +23,8 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.camera.core.Preview
+import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -56,17 +58,29 @@ class MainActivity : AppCompatActivity() {
     private lateinit var cameraStatusText: TextView
     private lateinit var motionStatusText: TextView
     private lateinit var recordingsContainer: LinearLayout
+    private lateinit var cameraPreview: PreviewView
+    private lateinit var previewHintText: TextView
+    private var previewSurfaceProvider: Preview.SurfaceProvider? = null
     private var activePlaybackFile: File? = null
     private var pendingAction: String? = null
 
     private val permissionRequest = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
         val requiredGranted = result[Manifest.permission.CAMERA] == true &&
-            (Build.VERSION.SDK_INT < 33 || result[Manifest.permission.POST_NOTIFICATIONS] == true) &&
-            (!audioCheck.isChecked || result[Manifest.permission.RECORD_AUDIO] == true)
+            (Build.VERSION.SDK_INT < 33 || result[Manifest.permission.POST_NOTIFICATIONS] == true)
         val action = pendingAction
         pendingAction = null
-        if (requiredGranted && action != null) startCameraService(action)
-        else if (action != null) toast("Camera and notification permissions are required")
+        if (requiredGranted && action != null) {
+            if (audioCheck.isChecked &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+            ) {
+                audioCheck.isChecked = false
+                AppGraph.settings.putBoolean(AppSettingsKeys.AUDIO_ENABLED, false)
+                toast("Microphone permission was not granted; continuing without audio")
+            }
+            startCameraService(action)
+        } else if (action != null) {
+            toast("Camera and notification permissions are required")
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -77,11 +91,33 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 launch { AppGraph.telegram.status.collect { statusText.text = it } }
-                launch { AppGraph.monitoringStatus.collect { cameraStatusText.text = it } }
+                launch {
+                    AppGraph.monitoringStatus.collect { state ->
+                        cameraStatusText.text = state
+                        val normalized = state.lowercase()
+                        val liveModeActive = normalized.startsWith("connecting to telegram live") ||
+                            normalized.startsWith("live streaming to telegram")
+                        previewHintText.text = when {
+                            liveModeActive -> "Telegram Live is using the camera.\nThe on-screen preview is currently available in motion-monitoring mode."
+                            else -> "Preview is idle\nStart motion monitoring to activate the camera"
+                        }
+                        previewHintText.visibility = if (isMotionPreviewActive(state)) View.GONE else View.VISIBLE
+                    }
+                }
                 launch { AppGraph.motionStatus.collect { motionStatusText.text = it } }
                 launch { AppGraph.recordingRevision.collect { refreshRecordings() } }
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        previewSurfaceProvider?.let { CameraMonitoringService.attachPreview(it) }
+    }
+
+    override fun onStop() {
+        previewSurfaceProvider?.let { CameraMonitoringService.detachPreview(it) }
+        super.onStop()
     }
 
     private fun buildInterface() {
@@ -111,6 +147,43 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(6), 0, dp(16))
         })
 
+        section(content, "Live camera preview")
+        cameraPreview = PreviewView(this).apply {
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+            scaleType = PreviewView.ScaleType.FILL_CENTER
+            setBackgroundColor(Color.BLACK)
+            contentDescription = "MotionWatch live camera preview"
+        }
+        previewSurfaceProvider = cameraPreview.surfaceProvider
+        val previewFrame = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            addView(cameraPreview, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            ))
+        }
+        previewHintText = TextView(this).apply {
+            text = "Preview is idle\nStart motion monitoring to activate the camera"
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setTextColor(Color.rgb(181, 196, 203))
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+        }
+        previewFrame.addView(previewHintText, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+        content.addView(previewFrame, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            dp(210)
+        ).apply { bottomMargin = dp(10) })
+        content.addView(TextView(this).apply {
+            text = "The preview appears while motion monitoring is active. When the app is backgrounded, the camera foreground service continues monitoring without the on-screen preview. Android 12+ displays its own camera-use privacy indicator while the camera is active."
+            textSize = 12f
+            setTextColor(Color.rgb(155, 173, 181))
+            setPadding(0, 0, 0, dp(8))
+        })
+
         section(content, "Telegram account")
         apiIdInput = field(content, "Telegram API ID", InputType.TYPE_CLASS_NUMBER)
         apiHashInput = field(content, "Telegram API hash", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
@@ -137,12 +210,12 @@ class MainActivity : AppCompatActivity() {
 
         section(content, "Camera modes")
         content.addView(TextView(this).apply {
-            text = "Only one mode can own the camera at a time. Starting a mode stops the previous mode first. Recording is stored encrypted after each completed segment."
+            text = "MotionWatch analyzes camera frames and starts recording only after movement is confirmed. Recording continues for five seconds after movement ends and is saved in encrypted segments of up to five minutes. Local recording does not require Telegram."
             textSize = 13f
             setTextColor(Color.rgb(181, 196, 203))
             setPadding(0, 0, 0, dp(12))
         })
-        addButton(content, "Start recording", true) { requestCameraMode(CameraMonitoringService.ACTION_START_RECORDING) }
+        addButton(content, "Start motion monitoring", true) { requestCameraMode(CameraMonitoringService.ACTION_START_RECORDING) }
         addButton(content, "Start Telegram live", true) { requestCameraMode(CameraMonitoringService.ACTION_START_LIVE) }
         addButton(content, "Stop camera and live stream", false) { stopCameraService() }
 
@@ -196,16 +269,43 @@ class MainActivity : AppCompatActivity() {
             val result = runCatching {
                 withContext(Dispatchers.IO) { AppGraph.recordings.listRecordings() }
             }
+            val recoveryResult = runCatching {
+                withContext(Dispatchers.IO) { AppGraph.recordings.listRecoveryFiles() }
+            }
             recordingsContainer.removeAllViews()
-            val entries = result.getOrElse { error ->
+            val entries = result.getOrDefault(emptyList())
+            if (result.isFailure) {
+                val error = result.exceptionOrNull()
                 recordingsContainer.addView(TextView(this@MainActivity).apply {
-                    text = "Could not read encrypted recording history: ${error.message ?: error.javaClass.simpleName}"
+                    text = "Could not read encrypted recording history: ${error?.message ?: error?.javaClass?.simpleName}"
                     setTextColor(Color.rgb(255, 150, 130))
                     textSize = 13f
                 })
-                return@launch
             }
-            if (entries.isEmpty()) {
+            val recoveryFiles = recoveryResult.getOrDefault(emptyList())
+            if (recoveryResult.isFailure) {
+                recordingsContainer.addView(TextView(this@MainActivity).apply {
+                    text = "Could not inspect the private recovery folder. Existing files have not been deleted."
+                    setTextColor(Color.rgb(255, 150, 130))
+                    textSize = 12f
+                })
+            }
+            if (recoveryFiles.isNotEmpty()) {
+                recordingsContainer.addView(TextView(this@MainActivity).apply {
+                    text = "Recovery needed: ${recoveryFiles.size} staged item(s) could not yet be safely imported. They have been retained privately instead of deleted."
+                    setTextColor(Color.rgb(255, 190, 120))
+                    textSize = 13f
+                    setPadding(0, dp(6), 0, dp(10))
+                })
+                recoveryFiles.take(5).forEach { file ->
+                    recordingsContainer.addView(TextView(this@MainActivity).apply {
+                        text = "${file.name} · ${file.length()} bytes"
+                        setTextColor(Color.rgb(181, 196, 203))
+                        textSize = 11f
+                    })
+                }
+            }
+            if (entries.isEmpty() && result.isSuccess) {
                 recordingsContainer.addView(TextView(this@MainActivity).apply {
                     text = "No saved recordings yet."
                     setTextColor(Color.rgb(181, 196, 203))
@@ -384,15 +484,15 @@ class MainActivity : AppCompatActivity() {
         audioCheck.isChecked = AppGraph.settings.getBoolean(AppSettingsKeys.AUDIO_ENABLED, false)
     }
 
-    private fun saveSettings(): Boolean {
+    private fun saveSettings(validateTelegram: Boolean = true): Boolean {
         val apiId = apiIdInput.text.toString().trim()
         val apiHash = apiHashInput.text.toString().trim()
         val channel = channelInput.text.toString().trim()
-        if (apiId.isNotEmpty() && (apiId.toIntOrNull() == null || apiId.toInt() <= 0)) {
+        if (validateTelegram && apiId.isNotEmpty() && (apiId.toIntOrNull() == null || apiId.toInt() <= 0)) {
             toast("Telegram API ID must be a positive number")
             return false
         }
-        if (channel.isNotEmpty() && runCatching { TelegramChatId.parseChannelId(channel) }.isFailure) {
+        if (validateTelegram && channel.isNotEmpty() && runCatching { TelegramChatId.parseChannelId(channel) }.isFailure) {
             toast("Enter a positive TDLib channel ID or a Bot API -100… channel ID")
             return false
         }
@@ -401,12 +501,24 @@ class MainActivity : AppCompatActivity() {
         AppGraph.settings.put(AppSettingsKeys.PHONE, phoneInput.text.toString().trim())
         AppGraph.settings.put(AppSettingsKeys.CHANNEL_ID, channel)
         AppGraph.settings.putBoolean(AppSettingsKeys.AUDIO_ENABLED, audioCheck.isChecked)
-        toast("Settings saved encrypted")
+        val telegramConfigured = apiId.toIntOrNull()?.let { it > 0 } == true &&
+            apiHash.isNotBlank() && channel.isNotBlank() &&
+            runCatching { TelegramChatId.parseChannelId(channel) }.isSuccess
+        toast(
+            if (telegramConfigured) "Settings saved encrypted"
+            else "Local settings saved encrypted · Telegram is not configured or needs correction"
+        )
         return true
     }
 
     private fun sendLoginCode() {
         if (!saveSettings()) return
+        if (apiIdInput.text.toString().trim().toIntOrNull()?.let { it > 0 } != true ||
+            apiHashInput.text.toString().isBlank() || phoneInput.text.toString().isBlank()
+        ) {
+            toast("Enter a valid Telegram API ID, API hash, and phone number")
+            return
+        }
         val phone = phoneInput.text.toString().trim()
         lifecycleScope.launch {
             runCatching {
@@ -453,7 +565,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun requestCameraMode(action: String) {
-        if (!saveSettings()) return
+        // Offline motion recording must remain usable even when optional Telegram
+        // fields are incomplete or invalid. Validate Telegram only for live mode.
+        if (!saveSettings(validateTelegram = action == CameraMonitoringService.ACTION_START_LIVE)) return
+        if (action == CameraMonitoringService.ACTION_START_LIVE && (
+            apiIdInput.text.toString().trim().toIntOrNull()?.let { it > 0 } != true ||
+                apiHashInput.text.toString().isBlank() || channelInput.text.toString().isBlank()
+        )) {
+            toast("Configure Telegram API credentials and a private channel before starting a live stream")
+            return
+        }
         pendingAction = action
         val required = mutableListOf(Manifest.permission.CAMERA)
         if (Build.VERSION.SDK_INT >= 33) required += Manifest.permission.POST_NOTIFICATIONS
@@ -466,14 +587,33 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startCameraService(action: String) {
+        val audioGranted = audioCheck.isChecked &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val intent = Intent(this, CameraMonitoringService::class.java)
             .setAction(action)
-            .putExtra(CameraMonitoringService.EXTRA_AUDIO_ENABLED, audioCheck.isChecked)
+            .putExtra(CameraMonitoringService.EXTRA_AUDIO_ENABLED, audioGranted)
         ContextCompat.startForegroundService(this, intent)
     }
 
     private fun stopCameraService() {
         startService(Intent(this, CameraMonitoringService::class.java).setAction(CameraMonitoringService.ACTION_STOP))
+    }
+
+    private fun isMotionPreviewActive(state: String): Boolean {
+        val normalized = state.lowercase()
+        if (
+            normalized.startsWith("stopped") ||
+            normalized.startsWith("monitoring stopped") ||
+            normalized.contains("failed") ||
+            normalized.contains("interrupted") ||
+            normalized.startsWith("could not")
+        ) return false
+        return normalized.startsWith("camera session bound") ||
+            normalized.startsWith("monitoring ·") ||
+            normalized.startsWith("movement detected") ||
+            normalized.startsWith("recording active") ||
+            normalized.startsWith("recording ·") ||
+            normalized.startsWith("encrypted recording saved")
     }
 
     private fun applyFullscreen() {

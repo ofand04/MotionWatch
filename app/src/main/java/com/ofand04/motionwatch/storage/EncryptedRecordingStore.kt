@@ -47,7 +47,16 @@ class EncryptedRecordingStore(context: Context) {
     fun importFinalizedFile(source: File, durationMillis: Long): RecordingEntry = lock.withLock {
         require(source.isFile && source.length() > 0L) { "Finalized recording is missing or empty" }
         require(durationMillis > 0L) { "Recording duration must be positive" }
+        check(source.absoluteFile.parentFile == stagingDirectory.absoluteFile) {
+            "Recording import source must be inside the private staging folder"
+        }
+
         val id = UUID.randomUUID().toString()
+        val pendingSource = File(stagingDirectory, "indexed_$id.pending-delete")
+        if (source.absoluteFile != pendingSource.absoluteFile) {
+            check(source.renameTo(pendingSource)) { "Could not journal the recording before encryption" }
+        }
+
         val temporary = File(readyDirectory, "$id.part")
         val encrypted = File(readyDirectory, "$id.mwv")
         var ciphertextCommitted = false
@@ -55,7 +64,7 @@ class EncryptedRecordingStore(context: Context) {
             check(readyDirectory.exists() || readyDirectory.mkdirs()) {
                 "Cannot create private recordings folder: ${readyDirectory.absolutePath}"
             }
-            cipher.encryptFile(RECORDING_KEY_ALIAS, source, temporary, RECORDING_MAGIC)
+            cipher.encryptFile(RECORDING_KEY_ALIAS, pendingSource, temporary, RECORDING_MAGIC)
             FileOutputStream(temporary, true).use { it.fd.sync() }
             try {
                 Files.move(
@@ -74,14 +83,14 @@ class EncryptedRecordingStore(context: Context) {
             entries.add(entry)
             writeIndex(entries)
 
-            // Remove plaintext only after ciphertext and the encrypted index are committed.
-            if (!source.delete()) {
-                source.renameTo(File(stagingDirectory, "indexed_$id.pending-delete"))
-            }
+            // The indexed_ marker makes the ciphertext/source relationship recoverable
+            // if the process dies between the encrypted-file move and index commit.
+            pendingSource.delete()
             entry
         } catch (error: Exception) {
             temporary.delete()
-            // Keep committed ciphertext if index writing failed; startup recovery rebuilds the index.
+            // Keep ciphertext after commit so startup can rebuild its index. Keep the
+            // journaled plaintext until recovery confirms that committed counterpart.
             if (!ciphertextCommitted) encrypted.delete()
             throw error
         }
@@ -92,6 +101,17 @@ class EncryptedRecordingStore(context: Context) {
         readIndex()
             .filter { File(readyDirectory, "${it.id}.mwv").isFile }
             .sortedByDescending { it.createdAtMillis }
+    }
+
+    /** Staged clips and import journals that still need recovery; never auto-deleted. */
+    fun listRecoveryFiles(): List<File> = lock.withLock {
+        stagingDirectory.listFiles()
+            ?.filter {
+                it.isFile && it.length() > 0L &&
+                    (it.extension.equals("mp4", ignoreCase = true) || it.name.startsWith("indexed_"))
+            }
+            ?.sortedByDescending { it.lastModified() }
+            .orEmpty()
     }
 
     /** Returns only recordings that still need Telegram delivery. */
@@ -177,9 +197,11 @@ class EncryptedRecordingStore(context: Context) {
     }
 
     /**
-     * Reconciles the encrypted index with committed ciphertext. Only files carrying
-     * the service's finalized_ prefix are eligible for recovery. An active_ MP4 is
-     * never promoted just because a media parser can read part of it.
+     * Reconciles the encrypted index with committed ciphertext, then attempts recovery
+     * of every private staged MP4. CameraX-finalized and failed-finalization files are
+     * imported only when Android can read their duration and video dimensions. Any
+     * file that cannot be validated remains in staging for manual inspection; it is
+     * never deleted merely because its filename indicates an interrupted capture.
      */
     fun recoverAfterProcessDeath() {
         lock.withLock {
@@ -214,24 +236,30 @@ class EncryptedRecordingStore(context: Context) {
                 writeIndex(repaired.values.toList())
             }
 
-            stagingDirectory.listFiles()?.filter { it.name.startsWith("indexed_") }?.forEach { it.delete() }
+            // Reconcile import journals before looking at ordinary staged MP4s. If
+            // ciphertext exists, the source was already committed and can be removed.
+            // If it does not, retry encryption from the preserved private source.
+            val journals = stagingDirectory.listFiles()
+                ?.filter { it.isFile && it.name.startsWith("indexed_") && it.name.endsWith(".pending-delete") }
+                .orEmpty()
+            for (pending in journals) {
+                val id = pending.name.removePrefix("indexed_").removeSuffix(".pending-delete")
+                if (ID_PATTERN.matches(id) && File(readyDirectory, "$id.mwv").isFile) {
+                    pending.delete()
+                    continue
+                }
+                val duration = readMp4Metadata(pending)?.first ?: continue
+                runCatching { importFinalizedFile(pending, duration) }
+            }
+
+            // Try to recover every staged MP4 that the platform can actually parse,
+            // including active_ and failed_finalize_ files. Unparseable files are
+            // retained privately rather than silently deleted.
             val candidates = stagingDirectory.listFiles()
-                ?.filter { it.isFile && it.extension == "mp4" }
+                ?.filter { it.isFile && it.extension.equals("mp4", ignoreCase = true) }
                 .orEmpty()
             for (candidate in candidates) {
-                if (!candidate.name.startsWith("finalized_")) {
-                    candidate.delete()
-                    continue
-                }
-                val nameDuration = Regex("^finalized_(\\d+)_.*\\.mp4$")
-                    .matchEntire(candidate.name)
-                    ?.groupValues?.getOrNull(1)?.toLongOrNull()
-                val parsedDuration = readMp4Metadata(candidate)?.first
-                val duration = parsedDuration ?: nameDuration
-                if (duration == null || duration <= 0L) {
-                    candidate.delete()
-                    continue
-                }
+                val duration = readMp4Metadata(candidate)?.first ?: continue
                 runCatching { importFinalizedFile(candidate, duration) }
             }
         }
