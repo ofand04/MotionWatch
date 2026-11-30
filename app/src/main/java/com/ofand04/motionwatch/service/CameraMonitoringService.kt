@@ -55,7 +55,7 @@ import java.util.concurrent.TimeUnit
 /** User-started, visible camera foreground service. It never starts from boot. */
 class CameraMonitoringService : LifecycleService() {
     private val transitionMutex = Mutex()
-    private val mainExecutor by lazy { ContextCompat.getMainExecutor(this) }
+    private val cameraMainExecutor by lazy { ContextCompat.getMainExecutor(this) }
     private var cameraProvider: ProcessCameraProvider? = null
     private var motionAnalyzer: MotionAnalyzer? = null
     private var analysisUseCase: ImageAnalysis? = null
@@ -141,7 +141,7 @@ class CameraMonitoringService : LifecycleService() {
             provider = provider,
             analyzer = analysisUseCase ?: error("Motion analysis did not initialize"),
             telegram = AppGraph.telegram,
-            onState = { state -> mainExecutor.execute { updateNotification(state) } },
+            onState = { state -> cameraMainExecutor.execute { updateNotification(state) } },
             onTerminalFailure = { reason ->
                 lifecycleScope.launch {
                     transitionMutex.withLock {
@@ -161,7 +161,7 @@ class CameraMonitoringService : LifecycleService() {
     private suspend fun prepareAnalysis() {
         val executor = Executors.newSingleThreadExecutor { runnable -> Thread(runnable, "MotionWatch-image-analysis") }
         val analyzer = MotionAnalyzer { score ->
-            mainExecutor.execute { updateNotification("Motion detected (${(score * 100).toInt()}% changed area)") }
+            cameraMainExecutor.execute { updateNotification("Motion detected (${(score * 100).toInt()}% changed area)") }
         }
         val analysis = ImageAnalysis.Builder()
             .setTargetResolution(android.util.Size(320, 180))
@@ -189,7 +189,7 @@ class CameraMonitoringService : LifecycleService() {
                 if (includeAudio) pending = pending.withAudioEnabled()
 
                 val recording = withContext(Dispatchers.Main.immediate) {
-                    pending.start(mainExecutor) { event ->
+                    pending.start(cameraMainExecutor) { event ->
                         if (event is VideoRecordEvent.Finalize && !finalized.isCompleted) finalized.complete(event)
                     }
                 }
@@ -280,7 +280,7 @@ class CameraMonitoringService : LifecycleService() {
                         if (continuation.isActive) continuation.resumeWith(Result.failure(error))
                     }
                 },
-                mainExecutor
+                cameraMainExecutor
             )
         }
         cameraProvider = provider
