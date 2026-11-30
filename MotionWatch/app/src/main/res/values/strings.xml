@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">MotionWatch</string>
+    <string name="service_channel_name">Camera monitoring</string>
+    <string name="service_channel_description">Visible notification while the camera is in use</string>
+</resources>

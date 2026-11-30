@@ -1,0 +1,322 @@
+package com.ofand04.motionwatch
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.os.Build
+import android.os.Bundle
+import android.text.InputType
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.CheckBox
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import com.ofand04.motionwatch.service.CameraMonitoringService
+import com.ofand04.motionwatch.telegram.TelegramChatId
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeout
+
+class MainActivity : AppCompatActivity() {
+    private lateinit var apiIdInput: EditText
+    private lateinit var apiHashInput: EditText
+    private lateinit var phoneInput: EditText
+    private lateinit var codeInput: EditText
+    private lateinit var passwordInput: EditText
+    private lateinit var emailInput: EditText
+    private lateinit var emailCodeInput: EditText
+    private lateinit var channelInput: EditText
+    private lateinit var audioCheck: CheckBox
+    private lateinit var statusText: TextView
+    private var pendingAction: String? = null
+
+    private val permissionRequest = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
+        val requiredGranted = result[Manifest.permission.CAMERA] == true &&
+            (Build.VERSION.SDK_INT < 33 || result[Manifest.permission.POST_NOTIFICATIONS] == true) &&
+            (!audioCheck.isChecked || result[Manifest.permission.RECORD_AUDIO] == true)
+        val action = pendingAction
+        pendingAction = null
+        if (requiredGranted && action != null) startCameraService(action)
+        else if (action != null) toast("Camera and notification permissions are required")
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        buildInterface()
+        restoreSettings()
+        applyFullscreen()
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                AppGraph.telegram.status.collect { statusText.text = it }
+            }
+        }
+    }
+
+    private fun buildInterface() {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22), dp(28), dp(22), dp(32))
+            setBackgroundColor(Color.rgb(16, 24, 32))
+        }
+        val scroll = ScrollView(this).apply { isFillViewport = true }
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        scroll.addView(
+            content,
+            ScrollView.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        )
+        root.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.MATCH_PARENT))
+
+        content.addView(TextView(this).apply {
+            text = "MotionWatch"
+            textSize = 30f
+            setTextColor(Color.WHITE)
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+        })
+        content.addView(TextView(this).apply {
+            text = "Camera monitoring · motion analysis · private encrypted recordings"
+            textSize = 14f
+            setTextColor(Color.rgb(181, 196, 203))
+            setPadding(0, dp(6), 0, dp(16))
+        })
+
+        section(content, "Telegram account")
+        apiIdInput = field(content, "Telegram API ID", InputType.TYPE_CLASS_NUMBER)
+        apiHashInput = field(content, "Telegram API hash", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        phoneInput = field(content, "Phone number with country code (+212…)", InputType.TYPE_CLASS_PHONE)
+        channelInput = field(content, "Private channel ID (TDLib positive or Bot API -100…)", InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_SIGNED)
+        emailInput = field(content, "Recovery email (only when Telegram requests it)", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS)
+        codeInput = field(content, "Telegram login code", InputType.TYPE_CLASS_NUMBER)
+        passwordInput = field(content, "Telegram two-step verification password", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        emailCodeInput = field(content, "Email verification code", InputType.TYPE_CLASS_TEXT)
+        audioCheck = CheckBox(this).apply {
+            text = "Include microphone audio (optional)"
+            setTextColor(Color.WHITE)
+            buttonTintList = android.content.res.ColorStateList.valueOf(Color.rgb(36, 184, 168))
+            setPadding(0, dp(10), 0, dp(10))
+        }
+        content.addView(audioCheck)
+
+        addButton(content, "Save Telegram settings", true) { saveSettings() }
+        addButton(content, "Send Telegram login code", false) { sendLoginCode() }
+        addButton(content, "Verify login code", false) { submitCode() }
+        addButton(content, "Submit two-step password", false) { submitPassword() }
+        addButton(content, "Submit recovery email", false) { submitEmail() }
+        addButton(content, "Verify email code", false) { submitEmailCode() }
+
+        section(content, "Camera modes")
+        content.addView(TextView(this).apply {
+            text = "Only one mode can own the camera at a time. Starting a mode stops the previous mode first. Recording is stored encrypted after each completed segment."
+            textSize = 13f
+            setTextColor(Color.rgb(181, 196, 203))
+            setPadding(0, 0, 0, dp(12))
+        })
+        addButton(content, "Start recording", true) { requestCameraMode(CameraMonitoringService.ACTION_START_RECORDING) }
+        addButton(content, "Start Telegram live", true) { requestCameraMode(CameraMonitoringService.ACTION_START_LIVE) }
+        addButton(content, "Stop camera and live stream", false) { stopCameraService() }
+
+        section(content, "Status")
+        statusText = TextView(this).apply {
+            text = "Not connected"
+            textSize = 14f
+            setTextColor(Color.rgb(36, 184, 168))
+            setPadding(0, dp(8), 0, dp(12))
+        }
+        content.addView(statusText)
+        content.addView(TextView(this).apply {
+            text = "Live broadcasts are published to Telegram and are not end-to-end encrypted. MotionWatch does not start the camera automatically after reboot."
+            textSize = 12f
+            setTextColor(Color.rgb(155, 173, 181))
+            setPadding(0, dp(8), 0, 0)
+        })
+        setContentView(root)
+    }
+
+    private fun section(parent: LinearLayout, title: String) {
+        parent.addView(TextView(this).apply {
+            text = title
+            textSize = 18f
+            setTextColor(Color.WHITE)
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setPadding(0, dp(18), 0, dp(8))
+        })
+    }
+
+    private fun field(parent: LinearLayout, hint: String, type: Int): EditText {
+        val edit = EditText(this).apply {
+            this.hint = hint
+            inputType = type
+            textSize = 14f
+            setSingleLine(true)
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.rgb(138, 157, 166))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setBackgroundColor(Color.rgb(32, 46, 55))
+        }
+        val params = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(50))
+        params.bottomMargin = dp(8)
+        parent.addView(edit, params)
+        return edit
+    }
+
+    private fun addButton(parent: LinearLayout, label: String, prominent: Boolean, action: () -> Unit) {
+        val button = Button(this).apply {
+            text = label
+            isAllCaps = false
+            textSize = 14f
+            setTextColor(if (prominent) Color.rgb(8, 24, 29) else Color.WHITE)
+            setBackgroundTintList(
+                android.content.res.ColorStateList.valueOf(
+                    if (prominent) Color.rgb(36, 184, 168) else Color.rgb(46, 64, 75)
+                )
+            )
+            setOnClickListener { action() }
+        }
+        val params = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48))
+        params.topMargin = dp(5)
+        params.bottomMargin = dp(5)
+        parent.addView(button, params)
+    }
+
+    private fun restoreSettings() {
+        apiIdInput.setText(AppGraph.settings.get(AppSettingsKeys.API_ID))
+        apiHashInput.setText(AppGraph.settings.get(AppSettingsKeys.API_HASH))
+        phoneInput.setText(AppGraph.settings.get(AppSettingsKeys.PHONE))
+        channelInput.setText(AppGraph.settings.get(AppSettingsKeys.CHANNEL_ID))
+        audioCheck.isChecked = AppGraph.settings.getBoolean(AppSettingsKeys.AUDIO_ENABLED, false)
+    }
+
+    private fun saveSettings(): Boolean {
+        val apiId = apiIdInput.text.toString().trim()
+        val apiHash = apiHashInput.text.toString().trim()
+        val channel = channelInput.text.toString().trim()
+        if (apiId.isNotEmpty() && (apiId.toIntOrNull() == null || apiId.toInt() <= 0)) {
+            toast("Telegram API ID must be a positive number")
+            return false
+        }
+        if (channel.isNotEmpty() && runCatching { TelegramChatId.parseChannelId(channel) }.isFailure) {
+            toast("Enter a positive TDLib channel ID or a Bot API -100… channel ID")
+            return false
+        }
+        AppGraph.settings.put(AppSettingsKeys.API_ID, apiId)
+        AppGraph.settings.put(AppSettingsKeys.API_HASH, apiHash)
+        AppGraph.settings.put(AppSettingsKeys.PHONE, phoneInput.text.toString().trim())
+        AppGraph.settings.put(AppSettingsKeys.CHANNEL_ID, channel)
+        AppGraph.settings.putBoolean(AppSettingsKeys.AUDIO_ENABLED, audioCheck.isChecked)
+        toast("Settings saved encrypted")
+        return true
+    }
+
+    private fun sendLoginCode() {
+        if (!saveSettings()) return
+        val phone = phoneInput.text.toString().trim()
+        lifecycleScope.launch {
+            runCatching {
+                AppGraph.telegram.initialize()
+                withTimeout(30_000L) {
+                    AppGraph.telegram.status.first { it.contains("enter your phone", ignoreCase = true) }
+                }
+                AppGraph.telegram.submitPhoneNumber(phone)
+            }.onSuccess { toast("Telegram login code requested") }
+                .onFailure { toast(it.message ?: "Could not request Telegram code") }
+        }
+    }
+
+    private fun submitCode() {
+        lifecycleScope.launch {
+            runCatching { AppGraph.telegram.submitLoginCode(codeInput.text.toString()) }
+                .onSuccess { toast("Login code submitted") }
+                .onFailure { toast(it.message ?: "Code verification failed") }
+        }
+    }
+
+    private fun submitPassword() {
+        lifecycleScope.launch {
+            runCatching { AppGraph.telegram.submitPassword(passwordInput.text.toString()) }
+                .onSuccess { toast("Password submitted") }
+                .onFailure { toast(it.message ?: "Password verification failed") }
+        }
+    }
+
+    private fun submitEmail() {
+        lifecycleScope.launch {
+            runCatching { AppGraph.telegram.submitEmailAddress(emailInput.text.toString()) }
+                .onSuccess { toast("Recovery email submitted") }
+                .onFailure { toast(it.message ?: "Email submission failed") }
+        }
+    }
+
+    private fun submitEmailCode() {
+        lifecycleScope.launch {
+            runCatching { AppGraph.telegram.submitEmailCode(emailCodeInput.text.toString()) }
+                .onSuccess { toast("Email code submitted") }
+                .onFailure { toast(it.message ?: "Email code verification failed") }
+        }
+    }
+
+    private fun requestCameraMode(action: String) {
+        if (!saveSettings()) return
+        pendingAction = action
+        val required = mutableListOf(Manifest.permission.CAMERA)
+        if (Build.VERSION.SDK_INT >= 33) required += Manifest.permission.POST_NOTIFICATIONS
+        if (audioCheck.isChecked) required += Manifest.permission.RECORD_AUDIO
+        val missing = required.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isEmpty()) {
+            pendingAction = null
+            startCameraService(action)
+        } else permissionRequest.launch(missing.toTypedArray())
+    }
+
+    private fun startCameraService(action: String) {
+        val intent = Intent(this, CameraMonitoringService::class.java)
+            .setAction(action)
+            .putExtra(CameraMonitoringService.EXTRA_AUDIO_ENABLED, audioCheck.isChecked)
+        ContextCompat.startForegroundService(this, intent)
+    }
+
+    private fun stopCameraService() {
+        startService(Intent(this, CameraMonitoringService::class.java).setAction(CameraMonitoringService.ACTION_STOP))
+    }
+
+    private fun applyFullscreen() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.navigationBarColor = Color.rgb(16, 24, 32)
+        window.statusBarColor = Color.rgb(16, 24, 32)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        hideSystemBars()
+    }
+
+    private fun hideSystemBars() {
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            hide(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) hideSystemBars()
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+    private fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+}
