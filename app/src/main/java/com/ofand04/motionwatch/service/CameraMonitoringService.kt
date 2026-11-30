@@ -5,6 +5,8 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
+import android.Manifest
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
@@ -186,7 +188,15 @@ class CameraMonitoringService : LifecycleService() {
                 val stagedFile = File(AppGraph.recordings.stagingDirectory, "active_${UUID.randomUUID()}.mp4")
                 val finalized = CompletableDeferred<VideoRecordEvent.Finalize>()
                 var pending = capture.output.prepareRecording(this@CameraMonitoringService, FileOutputOptions.Builder(stagedFile).build())
-                if (includeAudio) pending = pending.withAudioEnabled()
+                if (
+                    includeAudio &&
+                    ContextCompat.checkSelfPermission(
+                        this@CameraMonitoringService,
+                        Manifest.permission.RECORD_AUDIO
+                    ) == PackageManager.PERMISSION_GRANTED
+                ) {
+                    pending = pending.withAudioEnabled()
+                }
 
                 val recording = withContext(Dispatchers.Main.immediate) {
                     pending.start(cameraMainExecutor) { event ->
