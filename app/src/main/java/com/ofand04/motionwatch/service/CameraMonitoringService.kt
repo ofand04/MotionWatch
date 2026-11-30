@@ -38,6 +38,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -173,8 +174,9 @@ class CameraMonitoringService : LifecycleService() {
     }
 
     private suspend fun runRecordingLoop(capture: VideoCapture<Recorder>, includeAudio: Boolean) {
+        val coroutineContext = currentCoroutineContext()
         try {
-            while (isActive && !stopRequested) {
+            while (coroutineContext.isActive && !stopRequested) {
                 val freeBytes = android.os.StatFs(filesDir.absolutePath).availableBytes
                 if (freeBytes < MIN_FREE_BYTES) {
                     updateNotification("Recording stopped: low internal storage")
@@ -195,7 +197,7 @@ class CameraMonitoringService : LifecycleService() {
                 val startedAt = SystemClock.elapsedRealtime()
                 updateNotification("Recording — segment in progress")
 
-                while (isActive && !stopRequested && SystemClock.elapsedRealtime() - startedAt < SEGMENT_DURATION_MS) {
+                while (coroutineContext.isActive && !stopRequested && SystemClock.elapsedRealtime() - startedAt < SEGMENT_DURATION_MS) {
                     delay(500L)
                 }
                 withContext(Dispatchers.Main.immediate) {

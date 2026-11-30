@@ -93,7 +93,7 @@ class MotionAnalyzer(
             previousMat.put(0, 0, previousFrame)
             currentMat.put(0, 0, currentFrame)
             Core.absdiff(previousMat, currentMat, difference)
-            Imgproc.threshold(difference, mask, PIXEL_DIFFERENCE_THRESHOLD, 255.0, Imgproc.THRESH_BINARY)
+            Imgproc.threshold(difference, mask, PIXEL_DIFFERENCE_THRESHOLD.toDouble(), 255.0, Imgproc.THRESH_BINARY)
             Core.countNonZero(mask).toDouble() / (width * height).toDouble()
         } finally {
             previousMat.release()
