@@ -9,6 +9,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.MutableStateFlow
 
 class MotionWatchApplication : Application() {
     override fun onCreate() {
@@ -17,6 +18,7 @@ class MotionWatchApplication : Application() {
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             runCatching {
                 AppGraph.recordings.recoverAfterProcessDeath()
+                AppGraph.recordingRevision.value += 1
                 AppGraph.recordings.pendingIds().forEach { UploadScheduler.enqueue(this@MotionWatchApplication, it) }
             }
         }
@@ -24,6 +26,10 @@ class MotionWatchApplication : Application() {
 }
 
 object AppGraph {
+    val monitoringStatus = MutableStateFlow("Stopped")
+    val motionStatus = MutableStateFlow("Waiting for camera")
+    val recordingRevision = MutableStateFlow(0)
+
     lateinit var settings: EncryptedSettingsStore
         private set
     lateinit var recordings: EncryptedRecordingStore

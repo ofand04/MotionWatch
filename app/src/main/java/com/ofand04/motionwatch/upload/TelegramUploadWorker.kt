@@ -34,6 +34,7 @@ class TelegramUploadWorker(
         if (runCatching { AppGraph.recordings.isUploadCommitted(id) }.getOrDefault(false)) {
             return@withContext runCatching {
                 AppGraph.recordings.markUploaded(id)
+                AppGraph.recordingRevision.value += 1
                 Result.success()
             }.getOrElse { Result.retry() }
         }
@@ -70,6 +71,7 @@ class TelegramUploadWorker(
 
             AppGraph.telegram.sendVideo(channelId, plaintext, duration, width, height)
             AppGraph.recordings.markUploaded(id)
+            AppGraph.recordingRevision.value += 1
             Result.success()
         } catch (cancelled: CancellationException) {
             throw cancelled

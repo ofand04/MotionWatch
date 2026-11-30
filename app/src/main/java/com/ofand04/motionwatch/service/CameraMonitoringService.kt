@@ -70,6 +70,7 @@ class CameraMonitoringService : LifecycleService() {
     private var activeMode = MODE_STOPPED
     private var wakeLock: PowerManager.WakeLock? = null
     private var audioEnabled = false
+    private var recordingSavedThisSession = false
 
     override fun onCreate() {
         super.onCreate()
@@ -82,12 +83,16 @@ class CameraMonitoringService : LifecycleService() {
             ACTION_STOP -> {
                 lifecycleScope.launch {
                     transitionMutex.withLock { stopCurrentMode() }
+                    AppGraph.monitoringStatus.value =
+                        if (recordingSavedThisSession) "Stopped · encrypted recording saved" else "Stopped"
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf(startId)
                 }
             }
             ACTION_START_RECORDING, ACTION_START_LIVE -> {
                 audioEnabled = intent.getBooleanExtra(EXTRA_AUDIO_ENABLED, false)
+                recordingSavedThisSession = false
+                AppGraph.monitoringStatus.value = "Preparing camera…"
                 startForegroundNow("Preparing camera…", audioEnabled)
                 val requestedMode = if (intent.action == ACTION_START_LIVE) MODE_LIVE else MODE_RECORDING
                 lifecycleScope.launch {
@@ -96,7 +101,9 @@ class CameraMonitoringService : LifecycleService() {
                         try {
                             if (requestedMode == MODE_RECORDING) startRecordingMode() else startLiveMode()
                         } catch (error: Exception) {
-                            updateNotification("Could not start: ${safeMessage(error)}")
+                            val message = "Could not start: ${safeMessage(error)}"
+                            AppGraph.monitoringStatus.value = message
+                            updateNotification(message)
                             stopCurrentMode()
                         }
                     }
@@ -123,7 +130,9 @@ class CameraMonitoringService : LifecycleService() {
         }
         videoCapture = capture
         activeMode = MODE_RECORDING
+        recordingSavedThisSession = false
         stopRequested = false
+        AppGraph.monitoringStatus.value = "Camera session bound · preparing recording"
         acquireWakeLock()
         updateNotification("Recording — encrypted 5-minute segments")
         recordingJob = lifecycleScope.launch(Dispatchers.IO) {
@@ -143,7 +152,10 @@ class CameraMonitoringService : LifecycleService() {
             provider = provider,
             analyzer = analysisUseCase ?: error("Motion analysis did not initialize"),
             telegram = AppGraph.telegram,
-            onState = { state -> cameraMainExecutor.execute { updateNotification(state) } },
+            onState = { state ->
+                AppGraph.monitoringStatus.value = state
+                cameraMainExecutor.execute { updateNotification(state) }
+            },
             onTerminalFailure = { reason ->
                 lifecycleScope.launch {
                     transitionMutex.withLock {
@@ -161,9 +173,12 @@ class CameraMonitoringService : LifecycleService() {
     }
 
     private suspend fun prepareAnalysis() {
+        AppGraph.motionStatus.value = "Analyzing camera frames · waiting for movement"
         val executor = Executors.newSingleThreadExecutor { runnable -> Thread(runnable, "MotionWatch-image-analysis") }
         val analyzer = MotionAnalyzer { score ->
-            cameraMainExecutor.execute { updateNotification("Motion detected (${(score * 100).toInt()}% changed area)") }
+            val message = "Motion detected · ${(score * 100).toInt()}% changed area"
+            AppGraph.motionStatus.value = message
+            cameraMainExecutor.execute { updateNotification(message) }
         }
         val analysis = ImageAnalysis.Builder()
             .setTargetResolution(android.util.Size(320, 180))
@@ -200,11 +215,19 @@ class CameraMonitoringService : LifecycleService() {
 
                 val recording = withContext(Dispatchers.Main.immediate) {
                     pending.start(cameraMainExecutor) { event ->
-                        if (event is VideoRecordEvent.Finalize && !finalized.isCompleted) finalized.complete(event)
+                        when (event) {
+                            is VideoRecordEvent.Start -> {
+                                AppGraph.monitoringStatus.value = "Camera recording active"
+                            }
+                            is VideoRecordEvent.Finalize -> {
+                                if (!finalized.isCompleted) finalized.complete(event)
+                            }
+                        }
                     }
                 }
                 activeRecording = recording
                 val startedAt = SystemClock.elapsedRealtime()
+                AppGraph.monitoringStatus.value = "Recording · segment in progress"
                 updateNotification("Recording — segment in progress")
 
                 while (coroutineContext.isActive && !stopRequested && SystemClock.elapsedRealtime() - startedAt < SEGMENT_DURATION_MS) {
@@ -219,7 +242,9 @@ class CameraMonitoringService : LifecycleService() {
                 val duration = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(1L)
                 if (finalizeEvent.hasError()) {
                     stagedFile.delete()
-                    updateNotification("Camera recording error (${finalizeEvent.error})")
+                    val message = "Camera recording failed (${finalizeEvent.error})"
+                    AppGraph.monitoringStatus.value = message
+                    updateNotification(message)
                     if (!stopRequested) delay(2_000L)
                 } else {
                     val finalizedFile = File(
@@ -228,12 +253,17 @@ class CameraMonitoringService : LifecycleService() {
                     )
                     check(stagedFile.renameTo(finalizedFile)) { "Could not mark finalized video" }
                     val entry = AppGraph.recordings.importFinalizedFile(finalizedFile, duration)
+                    recordingSavedThisSession = true
+                    AppGraph.recordingRevision.value += 1
+                    AppGraph.monitoringStatus.value = "Encrypted recording saved · Telegram upload queued"
                     UploadScheduler.enqueue(this@CameraMonitoringService, entry.id)
                     updateNotification("Saved encrypted segment · Telegram upload queued")
                 }
             }
         } catch (error: Exception) {
-            updateNotification("Recording stopped: ${safeMessage(error)}")
+            val message = "Recording stopped: ${safeMessage(error)}"
+            AppGraph.monitoringStatus.value = message
+            updateNotification(message)
         } finally {
             activeRecording = null
             withContext(Dispatchers.Main.immediate) {
@@ -249,7 +279,15 @@ class CameraMonitoringService : LifecycleService() {
             releaseWakeLock()
             // On low storage or a recording error, keep a visible warning notification
             // but do not keep the camera or wake lock active. The user can restart or Stop.
-            if (!stopRequested) updateNotification("Recording stopped; check available storage or permissions")
+            if (!stopRequested) {
+                val message = if (recordingSavedThisSession) {
+                    "Monitoring stopped · at least one encrypted segment saved"
+                } else {
+                    "Monitoring stopped · no recording was saved; check storage or permissions"
+                }
+                AppGraph.monitoringStatus.value = message
+                updateNotification(message)
+            }
         }
     }
 

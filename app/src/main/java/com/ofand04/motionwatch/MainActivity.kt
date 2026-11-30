@@ -1,6 +1,7 @@
 package com.ofand04.motionwatch
 
 import android.Manifest
+import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -15,6 +16,8 @@ import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.MediaController
+import android.widget.VideoView
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -27,6 +30,12 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.work.WorkManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.text.DateFormat
+import java.util.Date
 import com.ofand04.motionwatch.service.CameraMonitoringService
 import com.ofand04.motionwatch.telegram.TelegramChatId
 import kotlinx.coroutines.launch
@@ -44,6 +53,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var channelInput: EditText
     private lateinit var audioCheck: CheckBox
     private lateinit var statusText: TextView
+    private lateinit var cameraStatusText: TextView
+    private lateinit var motionStatusText: TextView
+    private lateinit var recordingsContainer: LinearLayout
+    private var activePlaybackFile: File? = null
     private var pendingAction: String? = null
 
     private val permissionRequest = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
@@ -63,7 +76,10 @@ class MainActivity : AppCompatActivity() {
         applyFullscreen()
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                AppGraph.telegram.status.collect { statusText.text = it }
+                launch { AppGraph.telegram.status.collect { statusText.text = it } }
+                launch { AppGraph.monitoringStatus.collect { cameraStatusText.text = it } }
+                launch { AppGraph.motionStatus.collect { motionStatusText.text = it } }
+                launch { AppGraph.recordingRevision.collect { refreshRecordings() } }
             }
         }
     }
@@ -144,7 +160,174 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.rgb(155, 173, 181))
             setPadding(0, dp(8), 0, 0)
         })
+        section(content, "Camera status")
+        cameraStatusText = TextView(this).apply {
+            text = AppGraph.monitoringStatus.value
+            textSize = 14f
+            setTextColor(Color.rgb(36, 184, 168))
+            setPadding(0, dp(4), 0, dp(8))
+        }
+        content.addView(cameraStatusText)
+
+        motionStatusText = TextView(this).apply {
+            text = AppGraph.motionStatus.value
+            textSize = 13f
+            setTextColor(Color.rgb(181, 196, 203))
+            setPadding(0, 0, 0, dp(12))
+        }
+        content.addView(motionStatusText)
+
+        section(content, "Encrypted recordings")
+        recordingsContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        content.addView(recordingsContainer, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+        addButton(content, "Refresh recordings", false) { refreshRecordings() }
+
         setContentView(root)
+        refreshRecordings()
+    }
+
+    private fun refreshRecordings() {
+        if (!::recordingsContainer.isInitialized) return
+        lifecycleScope.launch {
+            val result = runCatching {
+                withContext(Dispatchers.IO) { AppGraph.recordings.listRecordings() }
+            }
+            recordingsContainer.removeAllViews()
+            val entries = result.getOrElse { error ->
+                recordingsContainer.addView(TextView(this@MainActivity).apply {
+                    text = "Could not read encrypted recording history: ${error.message ?: error.javaClass.simpleName}"
+                    setTextColor(Color.rgb(255, 150, 130))
+                    textSize = 13f
+                })
+                return@launch
+            }
+            if (entries.isEmpty()) {
+                recordingsContainer.addView(TextView(this@MainActivity).apply {
+                    text = "No saved recordings yet."
+                    setTextColor(Color.rgb(181, 196, 203))
+                    textSize = 13f
+                    setPadding(0, dp(4), 0, dp(8))
+                })
+                return@launch
+            }
+            entries.forEach { entry ->
+                val seconds = (entry.durationMillis / 1000L).coerceAtLeast(0L)
+                val duration = String.format("%d:%02d", seconds / 60L, seconds % 60L)
+                val created = DateFormat.getDateTimeInstance(
+                    DateFormat.MEDIUM, DateFormat.SHORT
+                ).format(Date(entry.createdAtMillis))
+                val row = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                    setBackgroundColor(Color.rgb(27, 40, 49))
+                }
+                row.addView(TextView(this@MainActivity).apply {
+                    text = "$created · $duration · ${if (entry.uploaded) "Uploaded to Telegram" else "Stored locally / upload pending"}"
+                    textSize = 13f
+                    setTextColor(Color.WHITE)
+                })
+                row.addView(TextView(this@MainActivity).apply {
+                    text = "Encrypted size: ${entry.encryptedBytes} bytes"
+                    textSize = 11f
+                    setTextColor(Color.rgb(155, 173, 181))
+                    setPadding(0, dp(3), 0, dp(7))
+                })
+                val actions = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                }
+                actions.addView(recordingActionButton("Play") { playRecording(entry) },
+                    LinearLayout.LayoutParams(0, dp(42), 1f))
+                actions.addView(recordingActionButton("Delete") { confirmDeleteRecording(entry.id) },
+                    LinearLayout.LayoutParams(0, dp(42), 1f))
+                row.addView(actions)
+                val params = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+                params.bottomMargin = dp(8)
+                recordingsContainer.addView(row, params)
+            }
+        }
+    }
+
+    private fun recordingActionButton(label: String, action: () -> Unit): Button =
+        Button(this).apply {
+            text = label
+            isAllCaps = false
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            setBackgroundTintList(android.content.res.ColorStateList.valueOf(Color.rgb(46, 64, 75)))
+            setOnClickListener { action() }
+        }
+
+    private fun playRecording(entry: com.ofand04.motionwatch.storage.EncryptedRecordingStore.RecordingEntry) {
+        lifecycleScope.launch {
+            val result = runCatching {
+                withContext(Dispatchers.IO) { AppGraph.recordings.decryptForPlayback(entry.id) }
+            }
+            result.onSuccess { file ->
+                if (isFinishing || isDestroyed) {
+                    file.delete()
+                    return@onSuccess
+                }
+                activePlaybackFile?.delete()
+                activePlaybackFile = file
+                val player = VideoView(this@MainActivity)
+                val controller = MediaController(this@MainActivity)
+                controller.setAnchorView(player)
+                player.setMediaController(controller)
+                val frame = FrameLayout(this@MainActivity).apply {
+                    addView(player, FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT, dp(250)
+                    ))
+                }
+                val dialog = AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Encrypted recording")
+                    .setView(frame)
+                    .setPositiveButton("Close", null)
+                    .create()
+                dialog.setOnDismissListener {
+                    player.stopPlayback()
+                    file.delete()
+                    if (activePlaybackFile == file) activePlaybackFile = null
+                }
+                dialog.show()
+                player.setOnPreparedListener { player.start() }
+                player.setOnErrorListener { _, _, _ ->
+                    toast("The recording could not be played")
+                    true
+                }
+                player.setVideoPath(file.absolutePath)
+            }.onFailure {
+                toast("Could not decrypt recording: ${it.message ?: it.javaClass.simpleName}")
+            }
+        }
+    }
+
+    private fun confirmDeleteRecording(id: String) {
+        AlertDialog.Builder(this)
+            .setTitle("Delete recording?")
+            .setMessage("This permanently deletes the encrypted local recording.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Delete") { _, _ ->
+                WorkManager.getInstance(this@MainActivity)
+                    .cancelUniqueWork("motionwatch-upload-$id")
+                lifecycleScope.launch {
+                    val result = runCatching {
+                        withContext(Dispatchers.IO) { AppGraph.recordings.deleteRecording(id) }
+                    }
+                    result.onSuccess {
+                        AppGraph.recordingRevision.value += 1
+                        toast("Encrypted recording deleted")
+                    }.onFailure {
+                        toast("Could not delete recording: ${it.message ?: it.javaClass.simpleName}")
+                    }
+                }
+            }
+            .show()
     }
 
     private fun section(parent: LinearLayout, title: String) {
@@ -316,6 +499,12 @@ class MainActivity : AppCompatActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) hideSystemBars()
+    }
+
+    override fun onDestroy() {
+        activePlaybackFile?.delete()
+        activePlaybackFile = null
+        super.onDestroy()
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
