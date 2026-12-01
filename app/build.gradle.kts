@@ -6,6 +6,18 @@ plugins {
 }
 
 android {
+    packaging {
+        jniLibs {
+            keepDebugSymbols += setOf(
+                "**/libc++_shared.so",
+                "**/libimage_processing_util_jni.so",
+                "**/libopencv_java4.so",
+                "**/libsurface_util_jni.so",
+                "**/libtdjni.so"
+            )
+        }
+    }
+
     namespace = "com.ofand04.motionwatch"
     compileSdk = 36
 
