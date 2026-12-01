@@ -1,13 +1,19 @@
 package com.ofand04.motionwatch.service
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
-import android.Manifest
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -16,14 +22,6 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.camera.video.FileOutputOptions
-import androidx.camera.video.FallbackStrategy
-import androidx.camera.video.Quality
-import androidx.camera.video.QualitySelector
-import androidx.camera.video.Recorder
-import androidx.camera.video.Recording
-import androidx.camera.video.VideoCapture
-import androidx.camera.video.VideoRecordEvent
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -34,48 +32,43 @@ import com.ofand04.motionwatch.AppSettingsKeys
 import com.ofand04.motionwatch.MainActivity
 import com.ofand04.motionwatch.R
 import com.ofand04.motionwatch.motion.MotionAnalyzer
-import com.ofand04.motionwatch.motion.MotionRecordingPolicy
+import com.ofand04.motionwatch.motion.MotionBox
+import com.ofand04.motionwatch.motion.MotionDetectionEvent
 import com.ofand04.motionwatch.stream.TelegramLivePublisher
 import com.ofand04.motionwatch.telegram.TelegramChatId
-import com.ofand04.motionwatch.upload.UploadScheduler
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.coroutines.channels.Channel
-import kotlin.coroutines.resume
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import java.io.File
+import java.text.DateFormat
+import java.util.Date
 import java.util.UUID
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import kotlin.coroutines.resume
 
-/** User-started, visible camera foreground service. It never starts from boot. */
+/** User-started, visible camera service. It detects movement but never stores local video. */
 class CameraMonitoringService : LifecycleService() {
     private val transitionMutex = Mutex()
+    @Volatile private var transitionJob: Job? = null
     private val cameraMainExecutor by lazy { ContextCompat.getMainExecutor(this) }
     private var cameraProvider: ProcessCameraProvider? = null
     private var motionAnalyzer: MotionAnalyzer? = null
     private var analysisUseCase: ImageAnalysis? = null
     private var previewUseCase: Preview? = null
     private var analysisExecutor: ExecutorService? = null
-    private val motionSignals = Channel<MotionSignal>(Channel.UNLIMITED)
-    private var activeRecording: Recording? = null
-    private var recordingJob: Job? = null
     private var livePublisher: TelegramLivePublisher? = null
-    @Volatile private var stopRequested = false
     @Volatile private var activeMode = MODE_STOPPED
     private var wakeLock: PowerManager.WakeLock? = null
     private var audioEnabled = false
-    private var recordingSavedThisSession = false
+    private var activeChannelId = 0L
+    @Volatile private var lastSnapshotAtMillis = 0L
 
     override fun onCreate() {
         super.onCreate()
@@ -87,38 +80,35 @@ class CameraMonitoringService : LifecycleService() {
         super.onStartCommand(intent, flags, startId)
         when (intent?.action) {
             ACTION_STOP -> {
+                // Cancel an in-progress connect/start operation immediately. Without this,
+                // the Stop button could wait for the RTMP connection timeout while the
+                // transition mutex remained held.
+                transitionJob?.cancel()
                 lifecycleScope.launch {
                     transitionMutex.withLock { stopCurrentMode() }
-                    val previousStatus = AppGraph.monitoringStatus.value
-                    val failureStillNeedsAttention =
-                        previousStatus.contains("failed", ignoreCase = true) ||
-                            previousStatus.contains("retained", ignoreCase = true) ||
-                            previousStatus.contains("recovery", ignoreCase = true) ||
-                            previousStatus.startsWith("Recording stopped:", ignoreCase = true) ||
-                            previousStatus.startsWith("Monitoring stopped:", ignoreCase = true) ||
-                            previousStatus.startsWith("Monitoring was interrupted", ignoreCase = true) ||
-                            previousStatus.startsWith("Could not start:", ignoreCase = true)
-                    AppGraph.monitoringStatus.value = when {
-                        failureStillNeedsAttention -> previousStatus
-                        previousStatus.startsWith("Live stream stopped", ignoreCase = true) -> previousStatus
-                        recordingSavedThisSession -> "Stopped · encrypted recording saved"
-                        else -> "Stopped · no encrypted recording was saved"
-                    }
+                    AppGraph.monitoringStatus.value = "Stopped"
+                    AppGraph.motionStatus.value = "Waiting for camera"
+                    AppGraph.motionBoxes.value = emptyList()
+                    AppGraph.motionPercentage.value = 0
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf(startId)
                 }
             }
-            ACTION_START_RECORDING, ACTION_START_LIVE -> {
+
+            ACTION_START_MONITORING, ACTION_START_LIVE -> {
+                transitionJob?.cancel()
                 audioEnabled = intent.getBooleanExtra(EXTRA_AUDIO_ENABLED, false)
-                recordingSavedThisSession = false
                 AppGraph.monitoringStatus.value = "Preparing camera…"
                 startForegroundNow("Preparing camera…", audioEnabled)
-                val requestedMode = if (intent.action == ACTION_START_LIVE) MODE_LIVE else MODE_RECORDING
-                lifecycleScope.launch {
+                val requestedMode = if (intent.action == ACTION_START_LIVE) MODE_LIVE else MODE_MONITORING
+                transitionJob = lifecycleScope.launch {
                     transitionMutex.withLock {
                         stopCurrentMode()
                         try {
-                            if (requestedMode == MODE_RECORDING) startRecordingMode() else startLiveMode()
+                            if (requestedMode == MODE_MONITORING) startMonitoringMode() else startLiveMode()
+                        } catch (cancelled: CancellationException) {
+                            withContext(NonCancellable) { stopCurrentMode() }
+                            throw cancelled
                         } catch (error: Exception) {
                             val message = "Could not start: ${safeMessage(error)}"
                             AppGraph.monitoringStatus.value = message
@@ -132,52 +122,44 @@ class CameraMonitoringService : LifecycleService() {
         return START_NOT_STICKY
     }
 
-    private suspend fun startRecordingMode() {
+    private suspend fun startMonitoringMode() {
         val provider = obtainCameraProvider()
-        prepareAnalysis()
-        val recorder = Recorder.Builder()
-            .setQualitySelector(
-                QualitySelector.fromOrderedList(
-                    listOf(Quality.HD, Quality.SD),
-                    FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)
-                )
-            )
-            .build()
-        val capture = VideoCapture.withOutput(recorder)
+        val analysis = prepareAnalysis()
         val preview = Preview.Builder().build()
-        activeMode = MODE_RECORDING
+        previewUseCase = preview
+        preview.setSurfaceProvider(pendingPreviewProvider)
         withContext(Dispatchers.Main.immediate) {
-            previewUseCase = preview
-            preview.setSurfaceProvider(pendingPreviewProvider)
             provider.bindToLifecycle(
                 this@CameraMonitoringService,
                 CameraSelector.DEFAULT_BACK_CAMERA,
                 preview,
-                analysisUseCase ?: error("Motion analysis did not initialize"),
-                capture
+                analysis
             )
         }
-        recordingSavedThisSession = false
-        stopRequested = false
-        AppGraph.monitoringStatus.value = "Camera session bound · preparing recording"
+        activeMode = MODE_MONITORING
         acquireWakeLock()
-        updateNotification("Monitoring — waiting for movement")
-        recordingJob = lifecycleScope.launch(Dispatchers.IO) {
-            runRecordingLoop(capture, audioEnabled)
-        }
+        AppGraph.monitoringStatus.value = "Monitoring · waiting for movement"
+        updateNotification("Motion detection active · no local video is saved")
     }
 
     private suspend fun startLiveMode() {
         val channelId = TelegramChatId.parseChannelId(AppGraph.settings.get(AppSettingsKeys.CHANNEL_ID))
         AppGraph.telegram.initialize()
         AppGraph.telegram.awaitReady(120_000L)
+
+        val serverUrl = AppGraph.settings.get(AppSettingsKeys.RTMP_SERVER_URL)
+        val streamKey = AppGraph.settings.get(AppSettingsKeys.RTMP_STREAM_KEY)
+        if (serverUrl.isNotBlank() xor streamKey.isNotBlank()) {
+            throw IllegalArgumentException("Enter both Telegram's RTMP server URL and stream key")
+        }
+
         val provider = obtainCameraProvider()
-        prepareAnalysis()
+        val analysis = prepareAnalysis()
         val publisher = TelegramLivePublisher(
             context = this,
             lifecycleOwner = this,
             provider = provider,
-            analyzer = analysisUseCase ?: error("Motion analysis did not initialize"),
+            analyzer = analysis,
             telegram = AppGraph.telegram,
             onState = { state ->
                 AppGraph.monitoringStatus.value = state
@@ -187,232 +169,143 @@ class CameraMonitoringService : LifecycleService() {
                 lifecycleScope.launch {
                     transitionMutex.withLock {
                         stopCurrentMode()
+                        AppGraph.monitoringStatus.value = reason
                         updateNotification(reason)
                     }
                 }
             }
         )
         livePublisher = publisher
+        activeChannelId = channelId
         activeMode = MODE_LIVE
+        lastSnapshotAtMillis = 0L
         acquireWakeLock()
         updateNotification("Starting Telegram live stream")
-        publisher.start(channelId, audioEnabled)
+        publisher.start(channelId, audioEnabled, serverUrl, streamKey)
     }
 
-    private suspend fun prepareAnalysis() {
-        while (motionSignals.tryReceive().isSuccess) { /* discard stale transitions from the previous camera mode */ }
-        AppGraph.motionStatus.value = "Motion analysis ready · waiting for movement"
-        val executor = Executors.newSingleThreadExecutor { runnable -> Thread(runnable, "MotionWatch-image-analysis") }
-        val analyzer = MotionAnalyzer { score, active ->
-            val percentage = (score * 100).toInt()
-            val message = if (active) {
-                "Movement detected · $percentage% changed area"
-            } else {
-                "Movement ended · monitoring continues"
-            }
-            AppGraph.motionStatus.value = message
-            if (activeMode == MODE_RECORDING) motionSignals.trySend(MotionSignal(active))
-            if (active && activeMode == MODE_RECORDING) {
-                AppGraph.monitoringStatus.value = "Movement detected · preparing recording"
-                cameraMainExecutor.execute { updateNotification("Movement detected · starting recording") }
-            }
+    private suspend fun prepareAnalysis(): ImageAnalysis {
+        val executor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "MotionWatch-image-analysis")
         }
+        val analyzer = MotionAnalyzer { event -> onMotionEvent(event) }
         val analysis = ImageAnalysis.Builder()
-            .setTargetResolution(android.util.Size(320, 180))
+            .setTargetResolution(android.util.Size(640, 360))
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .build()
         analysis.setAnalyzer(executor, analyzer)
         analysisExecutor = executor
         motionAnalyzer = analyzer
         analysisUseCase = analysis
+        AppGraph.motionStatus.value = "Motion analysis ready · waiting for movement"
+        AppGraph.motionBoxes.value = emptyList()
+        AppGraph.motionPercentage.value = 0
+        return analysis
     }
 
-    private suspend fun runRecordingLoop(capture: VideoCapture<Recorder>, includeAudio: Boolean) {
-        val coroutineContext = currentCoroutineContext()
-        var fileBeingCommitted: File? = null
-        var terminalStatus: String? = null
-        val recordingPolicy = MotionRecordingPolicy()
-        try {
-            while (coroutineContext.isActive && !stopRequested) {
-                // Do not create an MP4 until the analyzer has confirmed actual movement.
-                while (
-                    coroutineContext.isActive && !stopRequested &&
-                    !recordingPolicy.shouldRecord(SystemClock.elapsedRealtime())
-                ) {
-                    AppGraph.monitoringStatus.value = "Monitoring · waiting for movement"
-                    updateNotification("Monitoring · waiting for movement")
-                    val signal = motionSignals.receive()
-                    recordingPolicy.onMotionChanged(signal.active, SystemClock.elapsedRealtime())
-                }
-                if (!coroutineContext.isActive || stopRequested) break
+    private fun onMotionEvent(event: MotionDetectionEvent) {
+        val percentage = (event.score * 100.0).toInt().coerceIn(0, 100)
+        AppGraph.motionPercentage.value = percentage
+        AppGraph.motionBoxes.value = event.boxes
+        AppGraph.motionStatus.value = if (event.active) {
+            "Movement detected · $percentage% changed area"
+        } else {
+            "Movement ended · monitoring continues"
+        }
 
-                val freeBytes = android.os.StatFs(filesDir.absolutePath).availableBytes
-                if (freeBytes < MIN_FREE_BYTES) {
-                    val message = "Monitoring stopped: internal storage is below 128 MB"
-                    terminalStatus = message
-                    AppGraph.monitoringStatus.value = message
-                    updateNotification(message)
-                    break
-                }
-
-                check(AppGraph.recordings.stagingDirectory.exists() || AppGraph.recordings.stagingDirectory.mkdirs()) {
-                    "Cannot create private recording staging folder"
-                }
-                val stagedFile = File(AppGraph.recordings.stagingDirectory, "active_${UUID.randomUUID()}.mp4")
-                fileBeingCommitted = stagedFile
-                val finalized = CompletableDeferred<VideoRecordEvent.Finalize>()
-                var pending = capture.output.prepareRecording(
-                    this@CameraMonitoringService,
-                    FileOutputOptions.Builder(stagedFile).build()
-                )
-                if (
-                    includeAudio &&
-                    ContextCompat.checkSelfPermission(this@CameraMonitoringService, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-                ) {
-                    pending = pending.withAudioEnabled()
-                }
-
-                val recording = withContext(Dispatchers.Main.immediate) {
-                    pending.start(cameraMainExecutor) { event ->
-                        when (event) {
-                            is VideoRecordEvent.Start -> AppGraph.monitoringStatus.value = "Recording active · movement detected"
-                            is VideoRecordEvent.Finalize -> if (!finalized.isCompleted) finalized.complete(event)
-                        }
+        lifecycleScope.launch {
+            livePublisher?.updateDetection(event.boxes, percentage, event.active)
+            val jpeg = event.snapshotJpeg
+            if (activeMode == MODE_LIVE && event.active && jpeg != null) {
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastSnapshotAtMillis >= SNAPSHOT_COOLDOWN_MS) {
+                    lastSnapshotAtMillis = now
+                    val channelId = activeChannelId
+                    launch(Dispatchers.IO) {
+                        sendMotionSnapshot(channelId, jpeg, event.width, event.height, event.boxes, percentage)
                     }
                 }
-                activeRecording = recording
-                val startedAt = SystemClock.elapsedRealtime()
-                var quietPeriodFinished = false
-                AppGraph.monitoringStatus.value = "Recording active · movement detected"
-                updateNotification("Recording · movement-triggered segment in progress")
-
-                while (coroutineContext.isActive && !stopRequested) {
-                    val signal = withTimeoutOrNull(MOTION_POLL_INTERVAL_MS) { motionSignals.receive() }
-                    if (signal != null) {
-                        recordingPolicy.onMotionChanged(signal.active, SystemClock.elapsedRealtime())
-                    }
-
-                    val finishReason = recordingPolicy.finishReason(startedAt, SystemClock.elapsedRealtime())
-                    quietPeriodFinished = finishReason == MotionRecordingPolicy.FinishReason.QUIET_TAIL_FINISHED
-                    if (finishReason != null || stopRequested) break
-                }
-
-                withContext(Dispatchers.Main.immediate) {
-                    runCatching { recording.stop() }
-                }
-                val finalizeEvent = withTimeout(FINALIZE_TIMEOUT_MS) { finalized.await() }
-                if (activeRecording === recording) activeRecording = null
-                val duration = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(1L)
-
-                if (finalizeEvent.hasError()) {
-                    val preserved = File(
-                        AppGraph.recordings.stagingDirectory,
-                        "failed_finalize_${duration}_${UUID.randomUUID()}.mp4"
-                    )
-                    val preservedOk = stagedFile.isFile && stagedFile.renameTo(preserved)
-                    fileBeingCommitted = if (preservedOk) preserved else stagedFile
-                    val bytes = fileBeingCommitted?.length() ?: 0L
-                    val message = "Recording finalization failed (${finalizeEvent.error}); retained $bytes bytes for recovery"
-                    terminalStatus = message
-                    AppGraph.recordingRevision.value += 1
-                    AppGraph.monitoringStatus.value = message
-                    updateNotification(message)
-                    break
-                }
-
-                val finalizedFile = File(
-                    AppGraph.recordings.stagingDirectory,
-                    "finalized_${duration}_${UUID.randomUUID()}.mp4"
-                )
-                check(stagedFile.isFile && stagedFile.length() > 0L) {
-                    "CameraX finalized an empty or missing MP4 file"
-                }
-                check(stagedFile.renameTo(finalizedFile)) { "Could not mark finalized video" }
-                fileBeingCommitted = finalizedFile
-                val entry = AppGraph.recordings.importFinalizedFile(finalizedFile, duration)
-                fileBeingCommitted = null
-                recordingSavedThisSession = true
-                AppGraph.recordingRevision.value += 1
-
-                val telegramConfigured = AppGraph.settings.get(AppSettingsKeys.API_ID).toIntOrNull()?.let { it > 0 } == true &&
-                    AppGraph.settings.get(AppSettingsKeys.API_HASH).isNotBlank() &&
-                    runCatching { TelegramChatId.parseChannelId(AppGraph.settings.get(AppSettingsKeys.CHANNEL_ID)) }.isSuccess
-                val savedMessage = if (telegramConfigured) {
-                    UploadScheduler.enqueue(this@CameraMonitoringService, entry.id)
-                    "Encrypted recording saved · Telegram upload queued"
-                } else {
-                    "Encrypted recording saved locally · Telegram is not configured"
-                }
-                AppGraph.monitoringStatus.value = savedMessage
-                updateNotification(savedMessage)
-
-                if (quietPeriodFinished) recordingPolicy.resetAfterQuietTail()
             }
+        }
+        if (activeMode == MODE_LIVE) {
+            cameraMainExecutor.execute { updateNotification("Live stream active · motion detection ${if (event.active) "triggered" else "ready"}") }
+        } else if (activeMode == MODE_MONITORING && event.active) {
+            cameraMainExecutor.execute { updateNotification("Movement detected · ${percentage}% changed area") }
+        }
+    }
+
+    private suspend fun sendMotionSnapshot(
+        channelId: Long,
+        jpeg: ByteArray,
+        width: Int,
+        height: Int,
+        boxes: List<MotionBox>,
+        percentage: Int
+    ) {
+        val snapshot = File(cacheDir, "motion-${UUID.randomUUID()}.jpg")
+        try {
+            val annotated = withContext(Dispatchers.IO) { annotateSnapshot(jpeg, width, height, boxes, percentage) }
+            withContext(Dispatchers.IO) { snapshot.writeBytes(annotated) }
+            val date = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.MEDIUM).format(Date())
+            AppGraph.telegram.sendPhoto(
+                channelId = channelId,
+                jpegFile = snapshot,
+                width = width,
+                height = height,
+                caption = "Motion detected · $date · $percentage% changed area"
+            )
+            AppGraph.monitoringStatus.value = "Live streaming · motion snapshot sent to Telegram"
         } catch (cancelled: CancellationException) {
-            terminalStatus = "Monitoring was interrupted; staged files have been retained for recovery"
             throw cancelled
         } catch (error: Exception) {
-            val pending = fileBeingCommitted
-            val preservedInfo = if (pending != null && pending.isFile && pending.length() > 0L) {
-                " · private recovery copy retained: ${pending.name} (${pending.length()} bytes)"
-            } else {
-                ""
-            }
-            val message = "Recording stopped: ${safeMessage(error)}$preservedInfo"
-            terminalStatus = message
-            AppGraph.recordingRevision.value += 1
-            AppGraph.monitoringStatus.value = message
-            updateNotification(message)
+            AppGraph.monitoringStatus.value = "Live stream active · snapshot failed: ${safeMessage(error)}"
         } finally {
-            activeRecording = null
-            withContext(Dispatchers.Main.immediate) {
-                runCatching { cameraProvider?.unbindAll() }
-            }
-            previewUseCase = null
-            activeMode = MODE_STOPPED
-            motionAnalyzer?.close()
-            motionAnalyzer = null
-            analysisExecutor?.shutdownNow()
-            analysisExecutor = null
-            analysisUseCase = null
-            releaseWakeLock()
-            if (!stopRequested) {
-                val message = terminalStatus ?: if (recordingSavedThisSession) {
-                    "Monitoring stopped · encrypted recording(s) saved"
-                } else {
-                    "Monitoring stopped · no recording was saved; check camera and storage status"
-                }
-                AppGraph.monitoringStatus.value = message
-                updateNotification(message)
-            }
+            snapshot.delete()
         }
     }
 
-    private suspend fun stopCurrentMode() {
-        stopRequested = true
-        motionSignals.trySend(MotionSignal(active = false))
-        val recordingTask = recordingJob
-        if (recordingTask != null && recordingTask.isActive) {
-            recordingTask.join()
-        }
-        recordingJob = null
+    private fun annotateSnapshot(
+        jpeg: ByteArray,
+        width: Int,
+        height: Int,
+        boxes: List<MotionBox>,
+        percentage: Int
+    ): ByteArray {
+        val bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
+            ?: throw IllegalStateException("Could not decode the motion snapshot")
+        try {
+            val canvas = Canvas(bitmap)
+            val scaleX = bitmap.width.toFloat()
+            val scaleY = bitmap.height.toFloat()
+            val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.rgb(38, 220, 145)
+                style = Paint.Style.STROKE
+                strokeWidth = maxOf(3f, bitmap.width / 180f)
+            }
+            boxes.forEach { box ->
+                canvas.drawRect(
+                    RectF(box.left * scaleX, box.top * scaleY, box.right * scaleX, box.bottom * scaleY),
+                    border
+                )
+            }
+            val label = "MOTION  ${percentage}%"
+            val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE
+                textSize = maxOf(18f, bitmap.width / 28f)
+                typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+            }
+            val padding = maxOf(8f, bitmap.width / 80f)
+            val labelWidth = text.measureText(label)
+            val panel = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(190, 8, 24, 28) }
+            canvas.drawRoundRect(8f, 8f, labelWidth + padding * 3, text.textSize + padding * 3, 8f, 8f, panel)
+            canvas.drawText(label, padding * 2, text.textSize + padding, text)
 
-        val publisher = livePublisher
-        livePublisher = null
-        if (publisher != null) runCatching { publisher.stop() }
-
-        withContext(Dispatchers.Main.immediate) {
-            runCatching { previewUseCase?.setSurfaceProvider(null) }
-            previewUseCase = null
-            runCatching { cameraProvider?.unbindAll() }
+            val output = java.io.ByteArrayOutputStream()
+            bitmap.compress(Bitmap.CompressFormat.JPEG, SNAPSHOT_JPEG_QUALITY, output)
+            return output.toByteArray()
+        } finally {
+            bitmap.recycle()
         }
-        analysisUseCase = null
-        motionAnalyzer?.close()
-        motionAnalyzer = null
-        analysisExecutor?.shutdownNow()
-        analysisExecutor = null
-        releaseWakeLock()
-        activeMode = MODE_STOPPED
     }
 
     private suspend fun obtainCameraProvider(): ProcessCameraProvider {
@@ -434,6 +327,28 @@ class CameraMonitoringService : LifecycleService() {
         return provider
     }
 
+    private suspend fun stopCurrentMode() {
+        val publisher = livePublisher
+        livePublisher = null
+        if (publisher != null) runCatching { publisher.stop() }
+
+        withContext(Dispatchers.Main.immediate) {
+            runCatching { previewUseCase?.setSurfaceProvider(null) }
+            previewUseCase = null
+            runCatching { cameraProvider?.unbindAll() }
+        }
+        analysisUseCase = null
+        motionAnalyzer?.close()
+        motionAnalyzer = null
+        analysisExecutor?.shutdownNow()
+        analysisExecutor = null
+        activeMode = MODE_STOPPED
+        activeChannelId = 0L
+        AppGraph.motionBoxes.value = emptyList()
+        AppGraph.motionPercentage.value = 0
+        releaseWakeLock()
+    }
+
     private fun startForegroundNow(text: String, includeAudio: Boolean) {
         val notification = buildNotification(text)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -441,15 +356,12 @@ class CameraMonitoringService : LifecycleService() {
             if (includeAudio) serviceType = serviceType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
             ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, serviceType)
         } else {
-            // Camera/microphone service-type constants were added in API 30. Android 10
-            // supports foreground camera access without passing those newer type bits.
             ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, 0)
         }
     }
 
     private fun updateNotification(text: String) {
-        val notification = buildNotification(text)
-        getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification)
+        getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification(text))
     }
 
     private fun buildNotification(text: String): Notification {
@@ -491,11 +403,12 @@ class CameraMonitoringService : LifecycleService() {
 
     private fun acquireWakeLock() {
         if (wakeLock?.isHeld == true) return
-        val manager = getSystemService(PowerManager::class.java)
-        wakeLock = manager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MotionWatch:Capture").apply {
-            setReferenceCounted(false)
-            acquire()
-        }
+        wakeLock = getSystemService(PowerManager::class.java)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MotionWatch:Capture")
+            .apply {
+                setReferenceCounted(false)
+                acquire()
+            }
     }
 
     private fun releaseWakeLock() {
@@ -503,15 +416,20 @@ class CameraMonitoringService : LifecycleService() {
         wakeLock = null
     }
 
-    private fun safeMessage(error: Throwable): String = error.message?.take(150) ?: error.javaClass.simpleName
+    private fun safeMessage(error: Throwable): String = (error.message ?: error.javaClass.simpleName)
+        .replace(Regex("(?i)rtmps?://\\S+"), "[RTMP endpoint hidden]")
+        .replace(Regex("(?i)(stream[_ -]?key|password|api[_ -]?hash)=\\S+"), "$1=[hidden]")
+        .take(150)
 
     override fun onDestroy() {
-        stopRequested = true
-        runCatching { activeRecording?.stop() }
-        runCatching { livePublisher?.let { publisher -> kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch { publisher.stop() } } }
+        runCatching { livePublisher?.let { publisher ->
+            kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch { runCatching { publisher.stop() } }
+        } }
         runCatching { previewUseCase?.setSurfaceProvider(null) }
         runCatching { cameraProvider?.unbindAll() }
         previewUseCase = null
+        transitionJob?.cancel()
+        transitionJob = null
         if (activeInstance === this) activeInstance = null
         motionAnalyzer?.close()
         analysisExecutor?.shutdownNow()
@@ -520,8 +438,6 @@ class CameraMonitoringService : LifecycleService() {
     }
 
     override fun onBind(intent: Intent): IBinder? = super.onBind(intent)
-
-    private data class MotionSignal(val active: Boolean)
 
     private fun setPreviewSurfaceProvider(provider: Preview.SurfaceProvider?) {
         cameraMainExecutor.execute { previewUseCase?.setSurfaceProvider(provider) }
@@ -543,17 +459,16 @@ class CameraMonitoringService : LifecycleService() {
             }
         }
 
-        const val ACTION_START_RECORDING = "com.ofand04.motionwatch.action.START_RECORDING"
+        const val ACTION_START_MONITORING = "com.ofand04.motionwatch.action.START_MONITORING"
         const val ACTION_START_LIVE = "com.ofand04.motionwatch.action.START_LIVE"
         const val ACTION_STOP = "com.ofand04.motionwatch.action.STOP"
         const val EXTRA_AUDIO_ENABLED = "extra_audio_enabled"
         private const val MODE_STOPPED = 0
-        private const val MODE_RECORDING = 1
+        private const val MODE_MONITORING = 1
         private const val MODE_LIVE = 2
         private const val NOTIFICATION_ID = 401
         private const val NOTIFICATION_CHANNEL_ID = "motionwatch-camera"
-        private const val FINALIZE_TIMEOUT_MS = 60_000L
-        private const val MOTION_POLL_INTERVAL_MS = 250L
-        private const val MIN_FREE_BYTES = 128L * 1024L * 1024L
+        private const val SNAPSHOT_COOLDOWN_MS = 5_000L
+        private const val SNAPSHOT_JPEG_QUALITY = 86
     }
 }

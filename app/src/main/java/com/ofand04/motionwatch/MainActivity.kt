@@ -5,19 +5,19 @@ import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
-import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
-import android.widget.MediaController
-import android.widget.VideoView
+import android.widget.PopupMenu
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -26,25 +26,30 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.Preview
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
-import androidx.work.WorkManager
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import java.io.File
-import java.text.DateFormat
-import java.util.Date
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import com.ofand04.motionwatch.motion.MotionDetectionOverlayView
 import com.ofand04.motionwatch.service.CameraMonitoringService
+import com.ofand04.motionwatch.stream.TelegramRtmpEndpoint
 import com.ofand04.motionwatch.telegram.TelegramChatId
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 
+/** Telegram-inspired three-tab UI. All credentials remain in the encrypted settings store. */
 class MainActivity : AppCompatActivity() {
+    private lateinit var pageHost: FrameLayout
+    private lateinit var cameraPage: View
+    private lateinit var telegramPage: View
+    private lateinit var activityPage: View
+    private lateinit var tabCamera: TextView
+    private lateinit var tabTelegram: TextView
+    private lateinit var tabActivity: TextView
+
     private lateinit var apiIdInput: EditText
     private lateinit var apiHashInput: EditText
     private lateinit var phoneInput: EditText
@@ -53,26 +58,31 @@ class MainActivity : AppCompatActivity() {
     private lateinit var emailInput: EditText
     private lateinit var emailCodeInput: EditText
     private lateinit var channelInput: EditText
+    private lateinit var serverUrlInput: EditText
+    private lateinit var streamKeyInput: EditText
     private lateinit var audioCheck: CheckBox
-    private lateinit var statusText: TextView
-    private lateinit var cameraStatusText: TextView
-    private lateinit var motionStatusText: TextView
-    private lateinit var recordingsContainer: LinearLayout
+
     private lateinit var cameraPreview: PreviewView
-    private lateinit var previewHintText: TextView
+    private lateinit var detectionOverlay: MotionDetectionOverlayView
+    private lateinit var previewHint: TextView
+    private lateinit var cameraStatus: TextView
+    private lateinit var motionStatus: TextView
+    private lateinit var telegramStatus: TextView
+    private lateinit var activityStatus: TextView
+    private lateinit var snapshotStatus: TextView
     private var previewSurfaceProvider: Preview.SurfaceProvider? = null
-    private var activePlaybackFile: File? = null
     private var pendingAction: String? = null
 
     private val permissionRequest = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
-        val requiredGranted = result[Manifest.permission.CAMERA] == true &&
-            (Build.VERSION.SDK_INT < 33 || result[Manifest.permission.POST_NOTIFICATIONS] == true)
+        val cameraGranted = result[Manifest.permission.CAMERA] == true ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        val notificationsGranted = Build.VERSION.SDK_INT < 33 ||
+            result[Manifest.permission.POST_NOTIFICATIONS] == true ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
         val action = pendingAction
         pendingAction = null
-        if (requiredGranted && action != null) {
-            if (audioCheck.isChecked &&
-                ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
-            ) {
+        if (cameraGranted && notificationsGranted && action != null) {
+            if (audioCheck.isChecked && ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                 audioCheck.isChecked = false
                 AppGraph.settings.putBoolean(AppSettingsKeys.AUDIO_ENABLED, false)
                 toast("Microphone permission was not granted; continuing without audio")
@@ -87,393 +97,335 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         buildInterface()
         restoreSettings()
-        applyFullscreen()
+        configureWindow()
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                launch { AppGraph.telegram.status.collect { statusText.text = it } }
-                launch {
-                    AppGraph.monitoringStatus.collect { state ->
-                        cameraStatusText.text = state
-                        val normalized = state.lowercase()
-                        val liveModeActive = normalized.startsWith("connecting to telegram live") ||
-                            normalized.startsWith("live streaming to telegram")
-                        previewHintText.text = when {
-                            liveModeActive -> "Telegram Live is using the camera.\nThe on-screen preview is currently available in motion-monitoring mode."
-                            else -> "Preview is idle\nStart motion monitoring to activate the camera"
-                        }
-                        previewHintText.visibility = if (isMotionPreviewActive(state)) View.GONE else View.VISIBLE
+                launch { AppGraph.telegram.status.collect { state ->
+                    telegramStatus.text = state
+                    activityStatus.text = "Telegram: $state"
+                } }
+                launch { AppGraph.monitoringStatus.collect { state ->
+                    cameraStatus.text = state
+                    activityStatus.text = "Camera: $state\nMotion: ${AppGraph.motionStatus.value}"
+                    previewHint.visibility = if (state.startsWith("Monitoring", true) || state.startsWith("Movement", true)) View.GONE else View.VISIBLE
+                    if (state.contains("live streaming", true) || state.contains("connecting to telegram live", true)) {
+                        previewHint.text = "Live stream is using the camera.\nOpen your Telegram channel to view the broadcast."
+                    } else {
+                        previewHint.text = "Camera preview is idle\nStart detection to activate the camera"
                     }
-                }
-                launch { AppGraph.motionStatus.collect { motionStatusText.text = it } }
-                launch { AppGraph.recordingRevision.collect { refreshRecordings() } }
+                } }
+                launch { AppGraph.motionStatus.collect { state ->
+                    motionStatus.text = state
+                    activityStatus.text = "Camera: ${AppGraph.monitoringStatus.value}\nMotion: $state"
+                    val active = state.startsWith("Movement detected", true)
+                    detectionOverlay.update(AppGraph.motionBoxes.value, AppGraph.motionPercentage.value, active)
+                } }
+                launch { AppGraph.motionBoxes.collect { boxes ->
+                    val active = AppGraph.motionStatus.value.startsWith("Movement detected", true)
+                    detectionOverlay.update(boxes, AppGraph.motionPercentage.value, active)
+                } }
+                launch { AppGraph.motionPercentage.collect { percent ->
+                    val active = AppGraph.motionStatus.value.startsWith("Movement detected", true)
+                    detectionOverlay.update(AppGraph.motionBoxes.value, percent, active)
+                } }
             }
         }
     }
 
     override fun onStart() {
         super.onStart()
-        previewSurfaceProvider?.let { CameraMonitoringService.attachPreview(it) }
+        previewSurfaceProvider?.let(CameraMonitoringService::attachPreview)
     }
 
     override fun onStop() {
-        previewSurfaceProvider?.let { CameraMonitoringService.detachPreview(it) }
+        previewSurfaceProvider?.let(CameraMonitoringService::detachPreview)
         super.onStop()
     }
 
     private fun buildInterface() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(22), dp(28), dp(22), dp(32))
-            setBackgroundColor(Color.rgb(16, 24, 32))
+            setBackgroundColor(COLOR_BACKGROUND)
         }
-        val scroll = ScrollView(this).apply { isFillViewport = true }
-        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        scroll.addView(
-            content,
-            FrameLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-        )
-        root.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.MATCH_PARENT))
+        root.addView(buildTopBar(), LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(58)))
+        pageHost = FrameLayout(this).apply {
+            setBackgroundColor(COLOR_BACKGROUND)
+        }
+        root.addView(pageHost, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
-        content.addView(TextView(this).apply {
-            text = "MotionWatch"
-            textSize = 30f
+        cameraPage = buildCameraPage()
+        telegramPage = buildTelegramPage()
+        activityPage = buildActivityPage()
+        pageHost.addView(cameraPage)
+        pageHost.addView(telegramPage)
+        pageHost.addView(activityPage)
+        root.addView(buildBottomTabs(), LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(64)))
+        setContentView(root)
+        showTab(TAB_CAMERA)
+    }
+
+    private fun buildTopBar(): View = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(18), 0, dp(12), 0)
+        setBackgroundColor(COLOR_TOPBAR)
+        val mark = TextView(this@MainActivity).apply {
+            text = "M"
+            textSize = 19f
+            gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
-            typeface = android.graphics.Typeface.DEFAULT_BOLD
-        })
-        content.addView(TextView(this).apply {
-            text = "Camera monitoring · motion analysis · private encrypted recordings"
-            textSize = 14f
-            setTextColor(Color.rgb(181, 196, 203))
-            setPadding(0, dp(6), 0, dp(16))
-        })
+            typeface = Typeface.DEFAULT_BOLD
+            background = rounded(COLOR_ACCENT, 50)
+        }
+        addView(mark, LinearLayout.LayoutParams(dp(38), dp(38)))
+        val titleBox = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), 0, 0, 0)
+        }
+        titleBox.addView(label("MotionWatch", 18f, Color.WHITE, true))
+        titleBox.addView(label("Camera security", 11f, COLOR_MUTED))
+        addView(titleBox, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        val menu = TextView(this@MainActivity).apply {
+            text = "⋮"
+            textSize = 28f
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setPadding(dp(10), 0, dp(10), 0)
+            setOnClickListener { showOverflowMenu(this) }
+        }
+        addView(menu, LinearLayout.LayoutParams(dp(44), dp(48)))
+    }
 
-        section(content, "Live camera preview")
+    private fun buildBottomTabs(): View = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER
+        setBackgroundColor(COLOR_TOPBAR)
+        setPadding(dp(6), dp(5), dp(6), dp(5))
+        tabCamera = tab("◉", "Camera") { showTab(TAB_CAMERA) }
+        tabTelegram = tab("➤", "Telegram") { showTab(TAB_TELEGRAM) }
+        tabActivity = tab("≡", "Activity") { showTab(TAB_ACTIVITY) }
+        addView(tabCamera, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+        addView(tabTelegram, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+        addView(tabActivity, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+    }
+
+    private fun tab(icon: String, title: String, action: () -> Unit): TextView = TextView(this).apply {
+        text = "$icon\n$title"
+        gravity = Gravity.CENTER
+        textSize = 12f
+        setTextColor(COLOR_MUTED)
+        setOnClickListener { action() }
+    }
+
+    private fun showTab(tab: Int) {
+        cameraPage.visibility = if (tab == TAB_CAMERA) View.VISIBLE else View.GONE
+        telegramPage.visibility = if (tab == TAB_TELEGRAM) View.VISIBLE else View.GONE
+        activityPage.visibility = if (tab == TAB_ACTIVITY) View.VISIBLE else View.GONE
+        val selected = COLOR_ACCENT
+        tabCamera.setTextColor(if (tab == TAB_CAMERA) selected else COLOR_MUTED)
+        tabTelegram.setTextColor(if (tab == TAB_TELEGRAM) selected else COLOR_MUTED)
+        tabActivity.setTextColor(if (tab == TAB_ACTIVITY) selected else COLOR_MUTED)
+    }
+
+    private fun buildCameraPage(): View {
+        val content = verticalPage()
+        content.addView(sectionTitle("Camera", "Live preview and motion detection"))
+        val frame = FrameLayout(this).apply {
+            background = rounded(Color.BLACK, 16)
+            clipToOutline = true
+        }
         cameraPreview = PreviewView(this).apply {
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
             scaleType = PreviewView.ScaleType.FILL_CENTER
             setBackgroundColor(Color.BLACK)
-            contentDescription = "MotionWatch live camera preview"
+            contentDescription = "MotionWatch camera preview"
         }
         previewSurfaceProvider = cameraPreview.surfaceProvider
-        val previewFrame = FrameLayout(this).apply {
-            setBackgroundColor(Color.BLACK)
-            addView(cameraPreview, FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            ))
-        }
-        previewHintText = TextView(this).apply {
-            text = "Preview is idle\nStart motion monitoring to activate the camera"
+        frame.addView(cameraPreview, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, dp(230)))
+        detectionOverlay = MotionDetectionOverlayView(this)
+        frame.addView(detectionOverlay, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, dp(230)))
+        previewHint = TextView(this).apply {
+            text = "Camera preview is idle\nStart detection to activate the camera"
             textSize = 13f
             gravity = Gravity.CENTER
-            setTextColor(Color.rgb(181, 196, 203))
-            setPadding(dp(16), dp(12), dp(16), dp(12))
-        }
-        previewFrame.addView(previewHintText, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT,
-            FrameLayout.LayoutParams.MATCH_PARENT
-        ))
-        content.addView(previewFrame, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            dp(210)
-        ).apply { bottomMargin = dp(10) })
-        content.addView(TextView(this).apply {
-            text = "The preview appears while motion monitoring is active. When the app is backgrounded, the camera foreground service continues monitoring without the on-screen preview. Android 12+ displays its own camera-use privacy indicator while the camera is active."
-            textSize = 12f
-            setTextColor(Color.rgb(155, 173, 181))
-            setPadding(0, 0, 0, dp(8))
-        })
-
-        section(content, "Telegram account")
-        apiIdInput = field(content, "Telegram API ID", InputType.TYPE_CLASS_NUMBER)
-        apiHashInput = field(content, "Telegram API hash", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
-        phoneInput = field(content, "Phone number with country code (+212…)", InputType.TYPE_CLASS_PHONE)
-        channelInput = field(content, "Private channel ID (TDLib positive or Bot API -100…)", InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_SIGNED)
-        emailInput = field(content, "Recovery email (only when Telegram requests it)", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS)
-        codeInput = field(content, "Telegram login code", InputType.TYPE_CLASS_NUMBER)
-        passwordInput = field(content, "Telegram two-step verification password", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
-        emailCodeInput = field(content, "Email verification code", InputType.TYPE_CLASS_TEXT)
-        audioCheck = CheckBox(this).apply {
-            text = "Include microphone audio (optional)"
             setTextColor(Color.WHITE)
-            buttonTintList = android.content.res.ColorStateList.valueOf(Color.rgb(36, 184, 168))
-            setPadding(0, dp(10), 0, dp(10))
+            setPadding(dp(22), dp(10), dp(22), dp(10))
+            setBackgroundColor(Color.argb(145, 0, 0, 0))
+        }
+        frame.addView(previewHint, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, dp(230)))
+        content.addView(frame, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(230)).apply { bottomMargin = dp(12) })
+        content.addView(statusCard("Session", "Waiting", { cameraStatus = it }))
+        content.addView(statusCard("Motion detection", "Waiting for camera", { motionStatus = it }))
+
+        button(content, "Start motion detection", true) {
+            requestCameraMode(CameraMonitoringService.ACTION_START_MONITORING)
+        }
+        button(content, "Start Telegram live stream", false) {
+            requestCameraMode(CameraMonitoringService.ACTION_START_LIVE)
+        }
+        button(content, "Stop detection / live stream", false) { stopCameraService() }
+        content.addView(label("Motion boxes are shown on the live stream when movement is detected. A dated snapshot is sent to the configured channel.", 12f, COLOR_MUTED).apply {
+            setPadding(dp(4), dp(12), dp(4), dp(8))
+        })
+        return wrapPage(content)
+    }
+
+    private fun buildTelegramPage(): View {
+        val content = verticalPage()
+        content.addView(sectionTitle("Telegram", "Account, destination and live-stream setup"))
+        val stateCard = card()
+        telegramStatus = label(AppGraph.telegram.status.value, 13f, COLOR_ACCENT, true)
+        telegramStatus.setPadding(dp(14), dp(13), dp(14), dp(13))
+        stateCard.addView(telegramStatus)
+        content.addView(stateCard)
+
+        content.addView(sectionTitle("Account", "Credentials are encrypted on this device"))
+        apiIdInput = field("API ID", InputType.TYPE_CLASS_NUMBER)
+        apiHashInput = field("API Hash", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        phoneInput = field("Phone number, e.g. +212…", InputType.TYPE_CLASS_PHONE)
+        content.addView(apiIdInput)
+        content.addView(apiHashInput)
+        content.addView(phoneInput)
+        button(content, "Save Telegram settings", true) { saveSettings() }
+        button(content, "Request login code", false) { sendLoginCode() }
+
+        content.addView(sectionTitle("Authentication", "Only fill the field requested by Telegram"))
+        codeInput = field("Login code", InputType.TYPE_CLASS_NUMBER)
+        passwordInput = field("Two-step verification password", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        emailInput = field("Recovery email address", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS)
+        emailCodeInput = field("Email verification code", InputType.TYPE_CLASS_NUMBER)
+        content.addView(codeInput)
+        button(content, "Submit login code", false) { submitCode() }
+        content.addView(passwordInput)
+        button(content, "Submit two-step password", false) { submitPassword() }
+        content.addView(emailInput)
+        button(content, "Submit recovery email", false) { submitEmail() }
+        content.addView(emailCodeInput)
+        button(content, "Submit email code", false) { submitEmailCode() }
+
+        content.addView(sectionTitle("Destination channel", "Use the private channel ID beginning with -100"))
+        channelInput = field("Private channel ID (-100…)", InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_SIGNED)
+        content.addView(channelInput)
+
+        content.addView(sectionTitle("Telegram live stream", "From your channel, choose Stream with another app"))
+        serverUrlInput = field("RTMP Server URL (rtmp:// or rtmps://)", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        streamKeyInput = field("RTMP Stream Key", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        content.addView(serverUrlInput)
+        content.addView(streamKeyInput)
+        audioCheck = CheckBox(this).apply {
+            text = "Include microphone audio"
+            textSize = 14f
+            setTextColor(COLOR_TEXT)
+            buttonTintList = android.content.res.ColorStateList.valueOf(COLOR_ACCENT)
+            setPadding(dp(2), dp(5), 0, dp(7))
         }
         content.addView(audioCheck)
-
-        addButton(content, "Save Telegram settings", true) { saveSettings() }
-        addButton(content, "Send Telegram login code", false) { sendLoginCode() }
-        addButton(content, "Verify login code", false) { submitCode() }
-        addButton(content, "Submit two-step password", false) { submitPassword() }
-        addButton(content, "Submit recovery email", false) { submitEmail() }
-        addButton(content, "Verify email code", false) { submitEmailCode() }
-
-        section(content, "Camera modes")
-        content.addView(TextView(this).apply {
-            text = "MotionWatch analyzes camera frames and starts recording only after movement is confirmed. Recording continues for five seconds after movement ends and is saved in encrypted segments of up to five minutes. Local recording does not require Telegram."
-            textSize = 13f
-            setTextColor(Color.rgb(181, 196, 203))
-            setPadding(0, 0, 0, dp(12))
+        button(content, "Save channel and stream settings", true) { saveSettings() }
+        button(content, "Log out Telegram account", false) { confirmLogout() }
+        content.addView(label("Keep your API Hash and RTMP Stream Key private. The app never displays them in status messages.", 12f, COLOR_MUTED).apply {
+            setPadding(dp(4), dp(12), dp(4), dp(22))
         })
-        addButton(content, "Start motion monitoring", true) { requestCameraMode(CameraMonitoringService.ACTION_START_RECORDING) }
-        addButton(content, "Start Telegram live", true) { requestCameraMode(CameraMonitoringService.ACTION_START_LIVE) }
-        addButton(content, "Stop camera and live stream", false) { stopCameraService() }
+        return wrapPage(content)
+    }
 
-        section(content, "Status")
-        statusText = TextView(this).apply {
-            text = "Not connected"
-            textSize = 14f
-            setTextColor(Color.rgb(36, 184, 168))
-            setPadding(0, dp(8), 0, dp(12))
-        }
-        content.addView(statusText)
-        content.addView(TextView(this).apply {
-            text = "Live broadcasts are published to Telegram and are not end-to-end encrypted. MotionWatch does not start the camera automatically after reboot."
-            textSize = 12f
-            setTextColor(Color.rgb(155, 173, 181))
-            setPadding(0, dp(8), 0, 0)
+    private fun buildActivityPage(): View {
+        val content = verticalPage()
+        content.addView(sectionTitle("Activity", "Current session and detection status"))
+        activityStatus = label("Camera: ${AppGraph.monitoringStatus.value}\nMotion: ${AppGraph.motionStatus.value}", 14f, COLOR_TEXT)
+        val card = card()
+        card.addView(activityStatus)
+        content.addView(card)
+        snapshotStatus = label("Motion snapshots are sent to the selected Telegram channel during live streaming.", 13f, COLOR_MUTED)
+        content.addView(snapshotStatus)
+        button(content, "Open Telegram settings", false) { showTab(TAB_TELEGRAM) }
+        button(content, "Back to camera", false) { showTab(TAB_CAMERA) }
+        content.addView(label("Local video recording and the local recordings library have been removed. Motion screenshots are temporary and deleted after Telegram confirms upload.", 12f, COLOR_MUTED).apply {
+            setPadding(dp(4), dp(20), dp(4), dp(16))
         })
-        section(content, "Camera status")
-        cameraStatusText = TextView(this).apply {
-            text = AppGraph.monitoringStatus.value
-            textSize = 14f
-            setTextColor(Color.rgb(36, 184, 168))
-            setPadding(0, dp(4), 0, dp(8))
-        }
-        content.addView(cameraStatusText)
-
-        motionStatusText = TextView(this).apply {
-            text = AppGraph.motionStatus.value
-            textSize = 13f
-            setTextColor(Color.rgb(181, 196, 203))
-            setPadding(0, 0, 0, dp(12))
-        }
-        content.addView(motionStatusText)
-
-        section(content, "Encrypted recordings")
-        recordingsContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        content.addView(recordingsContainer, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ))
-        addButton(content, "Refresh recordings", false) { refreshRecordings() }
-
-        setContentView(root)
-        refreshRecordings()
+        return wrapPage(content)
     }
 
-    private fun refreshRecordings() {
-        if (!::recordingsContainer.isInitialized) return
-        lifecycleScope.launch {
-            val result = runCatching {
-                withContext(Dispatchers.IO) { AppGraph.recordings.listRecordings() }
-            }
-            val recoveryResult = runCatching {
-                withContext(Dispatchers.IO) { AppGraph.recordings.listRecoveryFiles() }
-            }
-            recordingsContainer.removeAllViews()
-            val entries = result.getOrDefault(emptyList())
-            if (result.isFailure) {
-                val error = result.exceptionOrNull()
-                recordingsContainer.addView(TextView(this@MainActivity).apply {
-                    text = "Could not read encrypted recording history: ${error?.message ?: error?.javaClass?.simpleName}"
-                    setTextColor(Color.rgb(255, 150, 130))
-                    textSize = 13f
-                })
-            }
-            val recoveryFiles = recoveryResult.getOrDefault(emptyList())
-            if (recoveryResult.isFailure) {
-                recordingsContainer.addView(TextView(this@MainActivity).apply {
-                    text = "Could not inspect the private recovery folder. Existing files have not been deleted."
-                    setTextColor(Color.rgb(255, 150, 130))
-                    textSize = 12f
-                })
-            }
-            if (recoveryFiles.isNotEmpty()) {
-                recordingsContainer.addView(TextView(this@MainActivity).apply {
-                    text = "Recovery needed: ${recoveryFiles.size} staged item(s) could not yet be safely imported. They have been retained privately instead of deleted."
-                    setTextColor(Color.rgb(255, 190, 120))
-                    textSize = 13f
-                    setPadding(0, dp(6), 0, dp(10))
-                })
-                recoveryFiles.take(5).forEach { file ->
-                    recordingsContainer.addView(TextView(this@MainActivity).apply {
-                        text = "${file.name} · ${file.length()} bytes"
-                        setTextColor(Color.rgb(181, 196, 203))
-                        textSize = 11f
-                    })
-                }
-            }
-            if (entries.isEmpty() && result.isSuccess) {
-                recordingsContainer.addView(TextView(this@MainActivity).apply {
-                    text = "No saved recordings yet."
-                    setTextColor(Color.rgb(181, 196, 203))
-                    textSize = 13f
-                    setPadding(0, dp(4), 0, dp(8))
-                })
-                return@launch
-            }
-            entries.forEach { entry ->
-                val seconds = (entry.durationMillis / 1000L).coerceAtLeast(0L)
-                val duration = String.format("%d:%02d", seconds / 60L, seconds % 60L)
-                val created = DateFormat.getDateTimeInstance(
-                    DateFormat.MEDIUM, DateFormat.SHORT
-                ).format(Date(entry.createdAtMillis))
-                val row = LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.VERTICAL
-                    setPadding(dp(12), dp(10), dp(12), dp(10))
-                    setBackgroundColor(Color.rgb(27, 40, 49))
-                }
-                row.addView(TextView(this@MainActivity).apply {
-                    text = "$created · $duration · ${if (entry.uploaded) "Uploaded to Telegram" else "Stored locally / upload pending"}"
-                    textSize = 13f
-                    setTextColor(Color.WHITE)
-                })
-                row.addView(TextView(this@MainActivity).apply {
-                    text = "Encrypted size: ${entry.encryptedBytes} bytes"
-                    textSize = 11f
-                    setTextColor(Color.rgb(155, 173, 181))
-                    setPadding(0, dp(3), 0, dp(7))
-                })
-                val actions = LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                }
-                actions.addView(recordingActionButton("Play") { playRecording(entry) },
-                    LinearLayout.LayoutParams(0, dp(42), 1f))
-                actions.addView(recordingActionButton("Delete") { confirmDeleteRecording(entry.id) },
-                    LinearLayout.LayoutParams(0, dp(42), 1f))
-                row.addView(actions)
-                val params = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-                )
-                params.bottomMargin = dp(8)
-                recordingsContainer.addView(row, params)
-            }
-        }
+    private fun verticalPage() = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(16), dp(12), dp(16), dp(22))
     }
 
-    private fun recordingActionButton(label: String, action: () -> Unit): Button =
-        Button(this).apply {
-            text = label
-            isAllCaps = false
-            textSize = 13f
-            setTextColor(Color.WHITE)
-            setBackgroundTintList(android.content.res.ColorStateList.valueOf(Color.rgb(46, 64, 75)))
-            setOnClickListener { action() }
-        }
-
-    private fun playRecording(entry: com.ofand04.motionwatch.storage.EncryptedRecordingStore.RecordingEntry) {
-        lifecycleScope.launch {
-            val result = runCatching {
-                withContext(Dispatchers.IO) { AppGraph.recordings.decryptForPlayback(entry.id) }
-            }
-            result.onSuccess { file ->
-                if (isFinishing || isDestroyed) {
-                    file.delete()
-                    return@onSuccess
-                }
-                activePlaybackFile?.delete()
-                activePlaybackFile = file
-                val player = VideoView(this@MainActivity)
-                val controller = MediaController(this@MainActivity)
-                controller.setAnchorView(player)
-                player.setMediaController(controller)
-                val frame = FrameLayout(this@MainActivity).apply {
-                    addView(player, FrameLayout.LayoutParams(
-                        FrameLayout.LayoutParams.MATCH_PARENT, dp(250)
-                    ))
-                }
-                val dialog = AlertDialog.Builder(this@MainActivity)
-                    .setTitle("Encrypted recording")
-                    .setView(frame)
-                    .setPositiveButton("Close", null)
-                    .create()
-                dialog.setOnDismissListener {
-                    player.stopPlayback()
-                    file.delete()
-                    if (activePlaybackFile == file) activePlaybackFile = null
-                }
-                dialog.show()
-                player.setOnPreparedListener { player.start() }
-                player.setOnErrorListener { _, _, _ ->
-                    toast("The recording could not be played")
-                    true
-                }
-                player.setVideoPath(file.absolutePath)
-            }.onFailure {
-                toast("Could not decrypt recording: ${it.message ?: it.javaClass.simpleName}")
-            }
-        }
+    private fun wrapPage(content: View): View = ScrollView(this).apply {
+        isFillViewport = true
+        clipToPadding = false
+        addView(content)
     }
 
-    private fun confirmDeleteRecording(id: String) {
-        AlertDialog.Builder(this)
-            .setTitle("Delete recording?")
-            .setMessage("This permanently deletes the encrypted local recording.")
-            .setNegativeButton("Cancel", null)
-            .setPositiveButton("Delete") { _, _ ->
-                WorkManager.getInstance(this@MainActivity)
-                    .cancelUniqueWork("motionwatch-upload-$id")
-                lifecycleScope.launch {
-                    val result = runCatching {
-                        withContext(Dispatchers.IO) { AppGraph.recordings.deleteRecording(id) }
-                    }
-                    result.onSuccess {
-                        AppGraph.recordingRevision.value += 1
-                        toast("Encrypted recording deleted")
-                    }.onFailure {
-                        toast("Could not delete recording: ${it.message ?: it.javaClass.simpleName}")
-                    }
-                }
-            }
-            .show()
+    private fun sectionTitle(title: String, subtitle: String): View = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(2), dp(12), dp(2), dp(9))
+        addView(label(title, 19f, COLOR_TEXT, true))
+        addView(label(subtitle, 12f, COLOR_MUTED).apply { setPadding(0, dp(3), 0, 0) })
     }
 
-    private fun section(parent: LinearLayout, title: String) {
-        parent.addView(TextView(this).apply {
-            text = title
-            textSize = 18f
-            setTextColor(Color.WHITE)
-            typeface = android.graphics.Typeface.DEFAULT_BOLD
-            setPadding(0, dp(18), 0, dp(8))
-        })
-    }
-
-    private fun field(parent: LinearLayout, hint: String, type: Int): EditText {
-        val edit = EditText(this).apply {
-            this.hint = hint
-            inputType = type
-            textSize = 14f
-            setSingleLine(true)
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.rgb(138, 157, 166))
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            setBackgroundColor(Color.rgb(32, 46, 55))
+    private fun statusCard(title: String, value: String, assign: (TextView) -> Unit): View {
+        val box = card()
+        box.orientation = LinearLayout.VERTICAL
+        box.addView(label(title.uppercase(), 10f, COLOR_MUTED, true))
+        val valueText = label(value, 13f, COLOR_ACCENT, true).apply {
+            tag = if (title == "Session") "camera_status" else "motion_status"
+            setPadding(0, dp(4), 0, 0)
         }
+        assign(valueText)
+        box.addView(valueText)
+        return box
+    }
+
+    private fun card() = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = rounded(COLOR_CARD, 14)
+        setPadding(dp(14), dp(10), dp(14), dp(10))
+        val params = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        params.bottomMargin = dp(10)
+        layoutParams = params
+    }
+
+    private fun field(hintText: String, type: Int): EditText = EditText(this).apply {
+        hint = hintText
+        inputType = type
+        textSize = 14f
+        setSingleLine(true)
+        setTextColor(COLOR_TEXT)
+        setHintTextColor(COLOR_MUTED)
+        setPadding(dp(13), dp(8), dp(13), dp(8))
+        background = rounded(COLOR_FIELD, 11)
         val params = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(50))
         params.bottomMargin = dp(8)
-        parent.addView(edit, params)
-        return edit
+        layoutParams = params
     }
 
-    private fun addButton(parent: LinearLayout, label: String, prominent: Boolean, action: () -> Unit) {
-        val button = Button(this).apply {
-            text = label
-            isAllCaps = false
+    private fun button(parent: LinearLayout, title: String, prominent: Boolean, action: () -> Unit) {
+        val item = TextView(this).apply {
+            text = title
+            gravity = Gravity.CENTER
             textSize = 14f
-            setTextColor(if (prominent) Color.rgb(8, 24, 29) else Color.WHITE)
-            setBackgroundTintList(
-                android.content.res.ColorStateList.valueOf(
-                    if (prominent) Color.rgb(36, 184, 168) else Color.rgb(46, 64, 75)
-                )
-            )
+            typeface = if (prominent) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            setTextColor(if (prominent) Color.WHITE else COLOR_ACCENT)
+            background = rounded(if (prominent) COLOR_BUTTON else COLOR_BUTTON_SUBTLE, 12)
+            setPadding(dp(14), 0, dp(14), 0)
             setOnClickListener { action() }
         }
         val params = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48))
-        params.topMargin = dp(5)
-        params.bottomMargin = dp(5)
-        parent.addView(button, params)
+        params.topMargin = dp(4)
+        params.bottomMargin = dp(6)
+        parent.addView(item, params)
+    }
+
+    private fun label(textValue: String, size: Float, color: Int, bold: Boolean = false) = TextView(this).apply {
+        text = textValue
+        textSize = size
+        setTextColor(color)
+        if (bold) typeface = Typeface.DEFAULT_BOLD
+    }
+
+    private fun rounded(color: Int, radiusDp: Int): GradientDrawable = GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = dp(radiusDp).toFloat()
     }
 
     private fun restoreSettings() {
@@ -481,99 +433,119 @@ class MainActivity : AppCompatActivity() {
         apiHashInput.setText(AppGraph.settings.get(AppSettingsKeys.API_HASH))
         phoneInput.setText(AppGraph.settings.get(AppSettingsKeys.PHONE))
         channelInput.setText(AppGraph.settings.get(AppSettingsKeys.CHANNEL_ID))
+        serverUrlInput.setText(AppGraph.settings.get(AppSettingsKeys.RTMP_SERVER_URL))
+        streamKeyInput.setText(AppGraph.settings.get(AppSettingsKeys.RTMP_STREAM_KEY))
         audioCheck.isChecked = AppGraph.settings.getBoolean(AppSettingsKeys.AUDIO_ENABLED, false)
     }
 
-    private fun saveSettings(validateTelegram: Boolean = true): Boolean {
+    private fun saveSettings(): Boolean {
         val apiId = apiIdInput.text.toString().trim()
         val apiHash = apiHashInput.text.toString().trim()
         val channel = channelInput.text.toString().trim()
-        if (validateTelegram && apiId.isNotEmpty() && (apiId.toIntOrNull() == null || apiId.toInt() <= 0)) {
+        val serverUrl = serverUrlInput.text.toString().trim()
+        val streamKey = streamKeyInput.text.toString().trim()
+        if (apiId.isNotEmpty() && (apiId.toIntOrNull() == null || apiId.toInt() <= 0)) {
             toast("Telegram API ID must be a positive number")
             return false
         }
-        if (validateTelegram && channel.isNotEmpty() && runCatching { TelegramChatId.parseChannelId(channel) }.isFailure) {
-            toast("Enter a positive TDLib channel ID or a Bot API -100… channel ID")
+        if (channel.isNotEmpty() && runCatching { TelegramChatId.parseChannelId(channel) }.isFailure) {
+            toast("Enter a valid channel ID such as -1001234567890")
             return false
+        }
+        if (serverUrl.isNotEmpty() xor streamKey.isNotEmpty()) {
+            toast("Enter both the RTMP Server URL and Stream Key")
+            return false
+        }
+        if (serverUrl.isNotEmpty()) {
+            val validation = runCatching { TelegramRtmpEndpoint.build(serverUrl, streamKey) }
+            if (validation.isFailure) {
+                toast(validation.exceptionOrNull()?.message ?: "Invalid RTMP settings")
+                return false
+            }
         }
         AppGraph.settings.put(AppSettingsKeys.API_ID, apiId)
         AppGraph.settings.put(AppSettingsKeys.API_HASH, apiHash)
         AppGraph.settings.put(AppSettingsKeys.PHONE, phoneInput.text.toString().trim())
         AppGraph.settings.put(AppSettingsKeys.CHANNEL_ID, channel)
+        AppGraph.settings.put(AppSettingsKeys.RTMP_SERVER_URL, serverUrl)
+        AppGraph.settings.put(AppSettingsKeys.RTMP_STREAM_KEY, streamKey)
         AppGraph.settings.putBoolean(AppSettingsKeys.AUDIO_ENABLED, audioCheck.isChecked)
-        val telegramConfigured = apiId.toIntOrNull()?.let { it > 0 } == true &&
-            apiHash.isNotBlank() && channel.isNotBlank() &&
-            runCatching { TelegramChatId.parseChannelId(channel) }.isSuccess
-        toast(
-            if (telegramConfigured) "Settings saved encrypted"
-            else "Local settings saved encrypted · Telegram is not configured or needs correction"
-        )
+        AppGraph.telegram.initialize()
+        toast("Settings saved securely")
         return true
     }
 
     private fun sendLoginCode() {
         if (!saveSettings()) return
+        val phone = phoneInput.text.toString().trim()
         if (apiIdInput.text.toString().trim().toIntOrNull()?.let { it > 0 } != true ||
-            apiHashInput.text.toString().isBlank() || phoneInput.text.toString().isBlank()
-        ) {
-            toast("Enter a valid Telegram API ID, API hash, and phone number")
+            apiHashInput.text.toString().isBlank() || phone.isBlank()) {
+            toast("Enter your API ID, API Hash and phone number first")
             return
         }
-        val phone = phoneInput.text.toString().trim()
         lifecycleScope.launch {
             runCatching {
                 AppGraph.telegram.initialize()
-                withTimeout(30_000L) {
-                    AppGraph.telegram.status.first { it.contains("enter your phone", ignoreCase = true) }
+                val authState = withTimeout(40_000L) {
+                    AppGraph.telegram.status.first { state ->
+                        state == "Telegram account authorized" ||
+                            state.contains("enter your telegram phone number", true) ||
+                            state.contains("enter the telegram login code", true) ||
+                            state.contains("two-step verification", true) ||
+                            state.contains("recovery email", true)
+                    }
                 }
-                AppGraph.telegram.submitPhoneNumber(phone)
-            }.onSuccess { toast("Telegram login code requested") }
-                .onFailure { toast(it.message ?: "Could not request Telegram code") }
+                when {
+                    authState == "Telegram account authorized" -> "This Telegram account is already authorized"
+                    authState.contains("login code", true) -> "Telegram is already waiting for the login code"
+                    else -> {
+                        AppGraph.telegram.submitPhoneNumber(phone)
+                        "Telegram login code requested"
+                    }
+                }
+            }.onSuccess { toast(it) }
+                .onFailure { toast(it.message ?: "Could not request Telegram login code") }
         }
     }
 
-    private fun submitCode() {
-        lifecycleScope.launch {
-            runCatching { AppGraph.telegram.submitLoginCode(codeInput.text.toString()) }
-                .onSuccess { toast("Login code submitted") }
-                .onFailure { toast(it.message ?: "Code verification failed") }
-        }
+    private fun submitCode() = runTelegramAction("Login code submitted") {
+        AppGraph.telegram.submitLoginCode(codeInput.text.toString())
     }
 
-    private fun submitPassword() {
-        lifecycleScope.launch {
-            runCatching { AppGraph.telegram.submitPassword(passwordInput.text.toString()) }
-                .onSuccess { toast("Password submitted") }
-                .onFailure { toast(it.message ?: "Password verification failed") }
-        }
+    private fun submitPassword() = runTelegramAction("Two-step password submitted") {
+        AppGraph.telegram.submitPassword(passwordInput.text.toString())
     }
 
-    private fun submitEmail() {
-        lifecycleScope.launch {
-            runCatching { AppGraph.telegram.submitEmailAddress(emailInput.text.toString()) }
-                .onSuccess { toast("Recovery email submitted") }
-                .onFailure { toast(it.message ?: "Email submission failed") }
-        }
+    private fun submitEmail() = runTelegramAction("Recovery email submitted") {
+        AppGraph.telegram.submitEmailAddress(emailInput.text.toString())
     }
 
-    private fun submitEmailCode() {
+    private fun submitEmailCode() = runTelegramAction("Email verification code submitted") {
+        AppGraph.telegram.submitEmailCode(emailCodeInput.text.toString())
+    }
+
+    private fun runTelegramAction(successMessage: String, action: suspend () -> Unit) {
         lifecycleScope.launch {
-            runCatching { AppGraph.telegram.submitEmailCode(emailCodeInput.text.toString()) }
-                .onSuccess { toast("Email code submitted") }
-                .onFailure { toast(it.message ?: "Email code verification failed") }
+            runCatching { action() }
+                .onSuccess { toast(successMessage) }
+                .onFailure { toast(it.message ?: "Telegram action failed") }
         }
     }
 
     private fun requestCameraMode(action: String) {
-        // Offline motion recording must remain usable even when optional Telegram
-        // fields are incomplete or invalid. Validate Telegram only for live mode.
-        if (!saveSettings(validateTelegram = action == CameraMonitoringService.ACTION_START_LIVE)) return
-        if (action == CameraMonitoringService.ACTION_START_LIVE && (
-            apiIdInput.text.toString().trim().toIntOrNull()?.let { it > 0 } != true ||
-                apiHashInput.text.toString().isBlank() || channelInput.text.toString().isBlank()
-        )) {
-            toast("Configure Telegram API credentials and a private channel before starting a live stream")
-            return
+        if (!saveSettings()) return
+        if (action == CameraMonitoringService.ACTION_START_LIVE) {
+            if (apiIdInput.text.toString().trim().toIntOrNull()?.let { it > 0 } != true ||
+                apiHashInput.text.toString().isBlank() || channelInput.text.toString().isBlank()) {
+                toast("Configure Telegram API ID, API Hash and channel ID first")
+                showTab(TAB_TELEGRAM)
+                return
+            }
+            if ((serverUrlInput.text.isNotBlank()) xor (streamKeyInput.text.isNotBlank())) {
+                toast("Both Telegram RTMP fields are required")
+                showTab(TAB_TELEGRAM)
+                return
+            }
         }
         pendingAction = action
         val required = mutableListOf(Manifest.permission.CAMERA)
@@ -583,7 +555,9 @@ class MainActivity : AppCompatActivity() {
         if (missing.isEmpty()) {
             pendingAction = null
             startCameraService(action)
-        } else permissionRequest.launch(missing.toTypedArray())
+        } else {
+            permissionRequest.launch(missing.toTypedArray())
+        }
     }
 
     private fun startCameraService(action: String) {
@@ -599,54 +573,59 @@ class MainActivity : AppCompatActivity() {
         startService(Intent(this, CameraMonitoringService::class.java).setAction(CameraMonitoringService.ACTION_STOP))
     }
 
-    private fun isMotionPreviewActive(state: String): Boolean {
-        val normalized = state.lowercase()
-        if (
-            normalized.startsWith("stopped") ||
-            normalized.startsWith("monitoring stopped") ||
-            normalized.contains("failed") ||
-            normalized.contains("interrupted") ||
-            normalized.startsWith("could not")
-        ) return false
-        return normalized.startsWith("camera session bound") ||
-            normalized.startsWith("monitoring ·") ||
-            normalized.startsWith("movement detected") ||
-            normalized.startsWith("recording active") ||
-            normalized.startsWith("recording ·") ||
-            normalized.startsWith("encrypted recording saved")
-    }
-
-    private fun applyFullscreen() {
-        WindowCompat.setDecorFitsSystemWindows(window, false)
-        window.navigationBarColor = Color.rgb(16, 24, 32)
-        window.statusBarColor = Color.rgb(16, 24, 32)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            window.attributes = window.attributes.apply {
-                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+    private fun confirmLogout() {
+        AlertDialog.Builder(this)
+            .setTitle("Log out of Telegram?")
+            .setMessage("This logs out the TDLib session on this device. It does not delete your Telegram account or revoke other devices.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Log out") { _, _ ->
+                lifecycleScope.launch {
+                    runCatching { AppGraph.telegram.logOut() }
+                        .onSuccess { toast("Telegram logout requested") }
+                        .onFailure { toast(it.message ?: "Telegram logout failed") }
+                }
             }
+            .show()
+    }
+
+    private fun showOverflowMenu(anchor: View) {
+        PopupMenu(this, anchor).apply {
+            menu.add("Camera").setOnMenuItemClickListener { showTab(TAB_CAMERA); true }
+            menu.add("Telegram settings").setOnMenuItemClickListener { showTab(TAB_TELEGRAM); true }
+            menu.add("Activity").setOnMenuItemClickListener { showTab(TAB_ACTIVITY); true }
+            menu.add("Stop camera session").setOnMenuItemClickListener { stopCameraService(); true }
+            show()
         }
+    }
+
+    private fun configureWindow() {
+        WindowCompat.setDecorFitsSystemWindows(window, true)
+        window.statusBarColor = COLOR_TOPBAR
+        window.navigationBarColor = COLOR_TOPBAR
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-        hideSystemBars()
-    }
-
-    private fun hideSystemBars() {
-        WindowInsetsControllerCompat(window, window.decorView).apply {
-            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            hide(WindowInsetsCompat.Type.systemBars())
-        }
-    }
-
-    override fun onWindowFocusChanged(hasFocus: Boolean) {
-        super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) hideSystemBars()
+        WindowInsetsControllerCompat(window, window.decorView).isAppearanceLightStatusBars = false
+        WindowInsetsControllerCompat(window, window.decorView).isAppearanceLightNavigationBars = false
     }
 
     override fun onDestroy() {
-        activePlaybackFile?.delete()
-        activePlaybackFile = null
         super.onDestroy()
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
     private fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+
+    companion object {
+        private const val TAB_CAMERA = 0
+        private const val TAB_TELEGRAM = 1
+        private const val TAB_ACTIVITY = 2
+        private const val COLOR_BACKGROUND = 0xFF0E1621.toInt()
+        private const val COLOR_TOPBAR = 0xFF17212B.toInt()
+        private const val COLOR_CARD = 0xFF1E2C3A.toInt()
+        private const val COLOR_FIELD = 0xFF243447.toInt()
+        private const val COLOR_TEXT = 0xFFF1F5F9.toInt()
+        private const val COLOR_MUTED = 0xFF9AAAB8.toInt()
+        private const val COLOR_ACCENT = 0xFF63B3F5.toInt()
+        private const val COLOR_BUTTON = 0xFF2B5278.toInt()
+        private const val COLOR_BUTTON_SUBTLE = 0xFF213447.toInt()
+    }
 }

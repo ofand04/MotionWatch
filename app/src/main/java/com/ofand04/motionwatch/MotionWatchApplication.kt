@@ -2,42 +2,45 @@ package com.ofand04.motionwatch
 
 import android.app.Application
 import com.ofand04.motionwatch.crypto.EncryptedSettingsStore
-import com.ofand04.motionwatch.storage.EncryptedRecordingStore
+import com.ofand04.motionwatch.motion.MotionBox
 import com.ofand04.motionwatch.telegram.TdlibClient
-import com.ofand04.motionwatch.upload.UploadScheduler
+import androidx.work.WorkManager
+import java.io.File
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.flow.MutableStateFlow
 
 class MotionWatchApplication : Application() {
+    private val migrationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private fun purgeLegacyRecordingData() {
+        val root = File(noBackupFilesDir, "motionwatch")
+        listOf("recording-staging", "recording-ready", "upload-staging", "playback-staging")
+            .forEach { name -> File(root, name).deleteRecursively() }
+        File(root, "recordings.index").delete()
+    }
+
     override fun onCreate() {
         super.onCreate()
         AppGraph.initialize(this)
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-            runCatching {
-                AppGraph.recordings.recoverAfterProcessDeath()
-                AppGraph.recordingRevision.value += 1
-                val telegramConfigured = AppGraph.settings.get(AppSettingsKeys.API_ID).toIntOrNull()?.let { it > 0 } == true &&
-                    AppGraph.settings.get(AppSettingsKeys.API_HASH).isNotBlank() &&
-                    runCatching { com.ofand04.motionwatch.telegram.TelegramChatId.parseChannelId(AppGraph.settings.get(AppSettingsKeys.CHANNEL_ID)) }.isSuccess
-                if (telegramConfigured) {
-                    AppGraph.recordings.pendingIds().forEach { UploadScheduler.enqueue(this@MotionWatchApplication, it) }
-                }
-            }
-        }
+        // Recreate the TDLib client on every process start. TDLib reads its persisted
+        // encrypted database and restores the existing authorized session when valid.
+        // Cancel migration-era recording uploads before removing their storage path.
+        runCatching { WorkManager.getInstance(this).cancelAllWorkByTag("motionwatch-upload") }
+        migrationScope.launch { purgeLegacyRecordingData() }
+        AppGraph.telegram.initialize()
     }
 }
 
 object AppGraph {
     val monitoringStatus = MutableStateFlow("Stopped")
     val motionStatus = MutableStateFlow("Waiting for camera")
-    val recordingRevision = MutableStateFlow(0)
+    val motionBoxes = MutableStateFlow<List<MotionBox>>(emptyList())
+    val motionPercentage = MutableStateFlow(0)
 
     lateinit var settings: EncryptedSettingsStore
-        private set
-    lateinit var recordings: EncryptedRecordingStore
         private set
     lateinit var telegram: TdlibClient
         private set
@@ -46,7 +49,6 @@ object AppGraph {
     fun initialize(application: Application) {
         if (::settings.isInitialized) return
         settings = EncryptedSettingsStore(application)
-        recordings = EncryptedRecordingStore(application)
         telegram = TdlibClient(application, settings)
     }
 }

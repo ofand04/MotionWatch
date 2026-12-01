@@ -6,17 +6,22 @@ import org.junit.Test
 
 class TelegramChatIdTest {
     @Test
-    fun parsesBotApiChannelId() {
-        assertEquals(1234567890L, TelegramChatId.parseChannelId("-1001234567890"))
+    fun preservesBotApiChannelDialogIdForTdlib() {
+        assertEquals(-1001234567890L, TelegramChatId.parseChannelId("-1001234567890"))
     }
 
     @Test
-    fun acceptsPositiveTdlibChannelId() {
-        assertEquals(1234567890L, TelegramChatId.parseChannelId(" 1234567890 "))
+    fun convertsRawPositiveChannelIdToNegativeTdlibChatId() {
+        assertEquals(-1001234567890L, TelegramChatId.parseChannelId(" 1234567890 "))
     }
 
     @Test
-    fun rejectsNonChannelIds() {
+    fun acceptsTelegramMaximumChannelDialogId() {
+        assertEquals(-1997852516352L, TelegramChatId.parseChannelId("-1997852516352"))
+    }
+
+    @Test
+    fun rejectsUserAndInvalidChatIds() {
         assertThrows(IllegalArgumentException::class.java) {
             TelegramChatId.parseChannelId("-123456")
         }
@@ -25,6 +30,9 @@ class TelegramChatIdTest {
         }
         assertThrows(IllegalArgumentException::class.java) {
             TelegramChatId.parseChannelId("9007199254740992")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            TelegramChatId.parseChannelId("not-a-channel")
         }
     }
 }

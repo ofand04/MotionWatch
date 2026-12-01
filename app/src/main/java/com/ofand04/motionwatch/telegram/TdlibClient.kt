@@ -45,8 +45,15 @@ class TdlibClient(
 
     fun initialize() {
         if (nativeClient != null || !initialized.compareAndSet(false, true)) return
-        val apiId = settings.get(KEY_API_ID).toIntOrNull()
-        val apiHash = settings.get(KEY_API_HASH)
+        val credentials = runCatching {
+            settings.get(KEY_API_ID).toIntOrNull() to settings.get(KEY_API_HASH)
+        }.getOrElse { error ->
+            _status.value = "Could not read encrypted Telegram settings: ${safeError(error)}"
+            initialized.set(false)
+            return
+        }
+        val apiId = credentials.first
+        val apiHash = credentials.second
         if (apiId == null || apiId <= 0 || apiHash.isBlank()) {
             _status.value = "Enter your Telegram API ID and hash first"
             initialized.set(false)
@@ -100,10 +107,12 @@ class TdlibClient(
                                 Locale.getDefault().toLanguageTag().ifBlank { "en" },
                                 Build.MODEL.ifBlank { "Android" },
                                 Build.VERSION.RELEASE.orEmpty(),
-                                "MotionWatch/0.1.0"
+                                "MotionWatch/0.1.3"
                             )
+                            // TDLib publishes the next authorization state itself. Do not
+                            // overwrite a fast AuthorizationStateReady update here; doing so
+                            // made returning users look logged out after reopening the app.
                             send(parameters)
-                            _status.value = "Telegram initialized; enter your phone number"
                         } catch (error: Exception) {
                             parametersSubmitted = false
                             _status.value = "TDLib setup failed: ${safeError(error)}"
@@ -119,7 +128,12 @@ class TdlibClient(
             "AuthorizationStateWaitOtherDeviceConfirmation" -> _status.value = "Confirm the login on your other Telegram device"
             "AuthorizationStateReady" -> _status.value = "Telegram account authorized"
             "AuthorizationStateLoggingOut", "AuthorizationStateClosing" -> _status.value = "Telegram session closing"
-            "AuthorizationStateClosed" -> _status.value = "Telegram session closed"
+            "AuthorizationStateClosed" -> {
+                _status.value = "Telegram session closed"
+                nativeClient = null
+                initialized.set(false)
+                parametersSubmitted = false
+            }
             else -> if (name.isNotBlank()) _status.value = "Telegram: ${name.removePrefix("AuthorizationState")}"
         }
     }
@@ -180,33 +194,36 @@ class TdlibClient(
         if (groupCallId > 0 && nativeClient != null) sendDynamic("EndGroupCall", groupCallId)
     }
 
-    /** Returns only when TDLib reports that the video message upload succeeded. */
-    suspend fun sendVideo(chatId: Long, localMp4: java.io.File, durationSeconds: Int, width: Int, height: Int) {
-        awaitReady()
-        require(localMp4.isFile && localMp4.length() > 0L)
-        val inputFile = createApiObject("InputFileLocal", localMp4.absolutePath)
-        val videoContent = createApiObject(
-            "InputMessageVideo",
-            inputFile,
-            null,
-            null,
-            0,
-            intArrayOf(),
-            durationSeconds.coerceAtLeast(1),
-            width,
-            height,
-            true,
-            null,
-            false,
-            null,
-            false
-        )
+    /** Logs out this TDLib session without deleting its database or settings. */
+    suspend fun logOut() {
+        val current = nativeClient ?: run {
+            _status.value = "Telegram is not connected"
+            return
+        }
+        check(current === nativeClient) { "Telegram client changed; retry logout" }
+        sendDynamic("LogOut")
+        withTimeout(30_000L) { status.first { it == "Telegram session closed" } }
+    }
 
-        val message = sendDynamicMessage(chatId, videoContent)
+    /**
+     * Sends a motion-triggered JPEG to the configured channel. The caller owns and
+     * deletes the temporary file only after this method returns or throws.
+     */
+    suspend fun sendPhoto(chatId: Long, jpegFile: java.io.File, width: Int, height: Int, caption: String) {
+        awaitReady()
+        require(jpegFile.isFile && jpegFile.length() in 1..(10L * 1024L * 1024L)) {
+            "Motion snapshot is missing, empty, or larger than Telegram's 10 MB limit"
+        }
+        require(width > 0 && height > 0 && width <= 10_000 && height <= 10_000) {
+            "Motion snapshot dimensions are not supported"
+        }
+
+        val inputFile = createApiObject("InputFileLocal", jpegFile.absolutePath)
+        val formattedText = createFormattedText(caption)
+        val photoContent = createPhotoContent(inputFile, formattedText, width, height)
+        val message = sendDynamicMessage(chatId, photoContent)
         val localMessageId = readLong(message, "id")
-        // TDLib emits this update after the file has actually uploaded. The replay buffer
-        // also covers a fast upload that finishes between sendMessage and this subscription.
-        val result = withTimeout(30 * 60 * 1000L) {
+        val result = withTimeout(10 * 60 * 1000L) {
             updates.first { update ->
                 val simple = update.javaClass.simpleName
                 (simple == "UpdateMessageSendSucceeded" || simple == "UpdateMessageSendFailed") &&
@@ -218,11 +235,47 @@ class TdlibClient(
             "UpdateMessageSendFailed" -> {
                 val error = readField(result, "error")
                 val messageText = error?.let { runCatching { readString(it, "message") }.getOrNull() }
-                    ?: "Telegram reported that the upload failed"
-                throw IllegalStateException(messageText)
+                    ?: "Telegram reported that the motion snapshot upload failed"
+                throw IllegalStateException(sanitizeMessage(messageText))
             }
-            else -> throw IllegalStateException("Unexpected Telegram upload response")
+            else -> throw IllegalStateException("Unexpected Telegram photo upload response")
         }
+    }
+
+    private fun createFormattedText(text: String): Any {
+        val entityClass = Class.forName("org.drinkless.tdlib.TdApi\$TextEntity")
+        val entities = java.lang.reflect.Array.newInstance(entityClass, 0)
+        return createApiObject("FormattedText", text, entities)
+    }
+
+    private fun createPhotoContent(inputFile: Any, formattedText: Any, width: Int, height: Int): Any {
+        val photoClass = Class.forName("org.drinkless.tdlib.TdApi\$InputMessagePhoto")
+        val constructor = photoClass.constructors.firstOrNull { candidate ->
+            candidate.parameterTypes.isNotEmpty() && candidate.parameterTypes[0].isAssignableFrom(inputFile.javaClass) &&
+                candidate.parameterTypes.any { it.isAssignableFrom(formattedText.javaClass) }
+        } ?: throw IllegalStateException("The installed TDLib build has no compatible InputMessagePhoto constructor")
+
+        var integerIndex = 0
+        var inputFileUsed = false
+        val arguments = Array<Any?>(constructor.parameterTypes.size) { index ->
+            val parameter = constructor.parameterTypes[index]
+            when {
+                parameter.isAssignableFrom(inputFile.javaClass) && !inputFileUsed -> {
+                    inputFileUsed = true
+                    inputFile
+                }
+                parameter.isAssignableFrom(formattedText.javaClass) -> formattedText
+                parameter.isArray && parameter.componentType == Integer.TYPE -> intArrayOf()
+                parameter == Integer.TYPE || parameter == Integer::class.java -> when (integerIndex++) {
+                    0 -> width
+                    1 -> height
+                    else -> 0
+                }
+                parameter == java.lang.Boolean.TYPE || parameter == java.lang.Boolean::class.java -> false
+                else -> null
+            }
+        }
+        return constructor.newInstance(*arguments)
     }
 
     private suspend fun sendDynamicMessage(chatId: Long, content: Any): TdApi.Object {
@@ -319,9 +372,12 @@ class TdlibClient(
         return field?.get(target)
     }
 
-    private fun safeError(error: Throwable): String =
-        error.message?.take(180)?.replace(Regex("(?i)(phone|code|password|hash|key)=\\S+"), "$1=[hidden]")
-            ?: error.javaClass.simpleName
+    private fun safeError(error: Throwable): String = sanitizeMessage(error.message ?: error.javaClass.simpleName)
+
+    private fun sanitizeMessage(message: String): String = message
+        .replace(Regex("(?i)(phone|code|password|hash|key)=\\S+"), "$1=[hidden]")
+        .replace(Regex("(?i)rtmps?://\\S+"), "[RTMP endpoint hidden]")
+        .take(180)
 
     companion object {
         private const val KEY_API_ID = "telegram_api_id"
