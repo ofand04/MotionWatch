@@ -109,9 +109,6 @@ class TdlibClient(
                                 Build.VERSION.RELEASE.orEmpty(),
                                 "MotionWatch/0.1.3"
                             )
-                            // TDLib publishes the next authorization state itself. Do not
-                            // overwrite a fast AuthorizationStateReady update here; doing so
-                            // made returning users look logged out after reopening the app.
                             send(parameters)
                         } catch (error: Exception) {
                             parametersSubmitted = false
@@ -170,7 +167,7 @@ class TdlibClient(
 
     data class RtmpCredentials(val groupCallId: Int, val endpoint: String)
 
-    suspend fun createRtmpLive(chatId: Long, title: String = "MotionWatch") : RtmpCredentials {
+    suspend fun createRtmpLive(chatId: Long, title: String = "MotionWatch"): RtmpCredentials {
         awaitReady()
         val call = sendDynamic("CreateVideoChat", chatId, title, 0, true)
         val groupCallId = readLong(call, "id").toInt()
@@ -250,32 +247,37 @@ class TdlibClient(
 
     private fun createPhotoContent(inputFile: Any, formattedText: Any, width: Int, height: Int): Any {
         val photoClass = Class.forName("org.drinkless.tdlib.TdApi\$InputMessagePhoto")
-        val constructor = photoClass.constructors.firstOrNull { candidate ->
-            candidate.parameterTypes.isNotEmpty() && candidate.parameterTypes[0].isAssignableFrom(inputFile.javaClass) &&
-                candidate.parameterTypes.any { it.isAssignableFrom(formattedText.javaClass) }
-        } ?: throw IllegalStateException("The installed TDLib build has no compatible InputMessagePhoto constructor")
+        val photo = photoClass.getDeclaredConstructor().newInstance()
+        val fields = photoClass.fields.associateBy { it.name }
 
-        var integerIndex = 0
-        var inputFileUsed = false
-        val arguments = Array<Any?>(constructor.parameterTypes.size) { index ->
-            val parameter = constructor.parameterTypes[index]
-            when {
-                parameter.isAssignableFrom(inputFile.javaClass) && !inputFileUsed -> {
-                    inputFileUsed = true
-                    inputFile
-                }
-                parameter.isAssignableFrom(formattedText.javaClass) -> formattedText
-                parameter.isArray && parameter.componentType == Integer.TYPE -> intArrayOf()
-                parameter == Integer.TYPE || parameter == Integer::class.java -> when (integerIndex++) {
-                    0 -> width
-                    1 -> height
-                    else -> 0
-                }
-                parameter == java.lang.Boolean.TYPE || parameter == java.lang.Boolean::class.java -> false
-                else -> null
+        fun setRequiredField(name: String, value: Any) {
+            val field = fields[name]
+                ?: throw IllegalStateException("TDLib InputMessagePhoto is missing field: $name")
+            require(field.type.isAssignableFrom(value.javaClass)) {
+                "TDLib InputMessagePhoto field $name has an incompatible type"
             }
+            field.set(photo, value)
         }
-        return constructor.newInstance(*arguments)
+
+        fun setOptionalField(name: String, value: Any) {
+            val field = fields[name] ?: return
+            require(field.type.isAssignableFrom(value.javaClass)) {
+                "TDLib InputMessagePhoto field $name has an incompatible type"
+            }
+            field.set(photo, value)
+        }
+
+        setRequiredField("photo", inputFile)
+        setRequiredField("width", width)
+        setRequiredField("height", height)
+        setRequiredField("caption", formattedText)
+
+        setOptionalField("addedStickerFileIds", intArrayOf())
+        setOptionalField("hasSpoiler", false)
+        setOptionalField("showCaptionAboveMedia", false)
+        setOptionalField("ttl", 0)
+
+        return photo
     }
 
     private suspend fun sendDynamicMessage(chatId: Long, content: Any): TdApi.Object {
