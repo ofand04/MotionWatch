@@ -80,9 +80,6 @@ class CameraMonitoringService : LifecycleService() {
         super.onStartCommand(intent, flags, startId)
         when (intent?.action) {
             ACTION_STOP -> {
-                // Cancel an in-progress connect/start operation immediately. Without this,
-                // the Stop button could wait for the RTMP connection timeout while the
-                // transition mutex remained held.
                 transitionJob?.cancel()
                 lifecycleScope.launch {
                     transitionMutex.withLock { stopCurrentMode() }
@@ -244,7 +241,9 @@ class CameraMonitoringService : LifecycleService() {
     ) {
         val snapshot = File(cacheDir, "motion-${UUID.randomUUID()}.jpg")
         try {
-            val annotated = withContext(Dispatchers.IO) { annotateSnapshot(jpeg, width, height, boxes, percentage) }
+            val annotated = withContext(Dispatchers.IO) {
+                annotateSnapshot(jpeg, width, height, boxes, percentage)
+            }
             withContext(Dispatchers.IO) { snapshot.writeBytes(annotated) }
             val date = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.MEDIUM).format(Date())
             AppGraph.telegram.sendPhoto(
@@ -271,37 +270,72 @@ class CameraMonitoringService : LifecycleService() {
         boxes: List<MotionBox>,
         percentage: Int
     ): ByteArray {
-        val bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
+        val decoded = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
             ?: throw IllegalStateException("Could not decode the motion snapshot")
+
+        val bitmap = try {
+            decoded.copy(Bitmap.Config.ARGB_8888, true)
+                ?: throw IllegalStateException("Could not create a mutable snapshot bitmap")
+        } finally {
+            decoded.recycle()
+        }
+
         try {
             val canvas = Canvas(bitmap)
             val scaleX = bitmap.width.toFloat()
             val scaleY = bitmap.height.toFloat()
+
             val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.rgb(38, 220, 145)
                 style = Paint.Style.STROKE
                 strokeWidth = maxOf(3f, bitmap.width / 180f)
             }
+
             boxes.forEach { box ->
                 canvas.drawRect(
-                    RectF(box.left * scaleX, box.top * scaleY, box.right * scaleX, box.bottom * scaleY),
+                    RectF(
+                        box.left * scaleX,
+                        box.top * scaleY,
+                        box.right * scaleX,
+                        box.bottom * scaleY
+                    ),
                     border
                 )
             }
+
             val label = "MOTION  ${percentage}%"
             val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.WHITE
                 textSize = maxOf(18f, bitmap.width / 28f)
-                typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+                typeface = android.graphics.Typeface.create(
+                    "sans-serif-medium",
+                    android.graphics.Typeface.BOLD
+                )
             }
+
             val padding = maxOf(8f, bitmap.width / 80f)
             val labelWidth = text.measureText(label)
-            val panel = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(190, 8, 24, 28) }
-            canvas.drawRoundRect(8f, 8f, labelWidth + padding * 3, text.textSize + padding * 3, 8f, 8f, panel)
+            val panel = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.argb(190, 8, 24, 28)
+            }
+
+            canvas.drawRoundRect(
+                8f,
+                8f,
+                labelWidth + padding * 3,
+                text.textSize + padding * 3,
+                8f,
+                8f,
+                panel
+            )
+
             canvas.drawText(label, padding * 2, text.textSize + padding, text)
 
             val output = java.io.ByteArrayOutputStream()
-            bitmap.compress(Bitmap.CompressFormat.JPEG, SNAPSHOT_JPEG_QUALITY, output)
+            check(bitmap.compress(Bitmap.CompressFormat.JPEG, SNAPSHOT_JPEG_QUALITY, output)) {
+                "Could not encode the motion snapshot"
+            }
+
             return output.toByteArray()
         } finally {
             bitmap.recycle()
@@ -422,9 +456,13 @@ class CameraMonitoringService : LifecycleService() {
         .take(150)
 
     override fun onDestroy() {
-        runCatching { livePublisher?.let { publisher ->
-            kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch { runCatching { publisher.stop() } }
-        } }
+        runCatching {
+            livePublisher?.let { publisher ->
+                kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                    runCatching { publisher.stop() }
+                }
+            }
+        }
         runCatching { previewUseCase?.setSurfaceProvider(null) }
         runCatching { cameraProvider?.unbindAll() }
         previewUseCase = null
