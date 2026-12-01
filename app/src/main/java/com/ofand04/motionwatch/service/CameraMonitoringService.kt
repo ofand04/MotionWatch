@@ -248,7 +248,7 @@ class CameraMonitoringService : LifecycleService() {
             withContext(Dispatchers.IO) { snapshot.writeBytes(annotated) }
             val date = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.MEDIUM).format(Date())
             AppGraph.telegram.sendPhoto(
-                channelId = channelId,
+                chatId = channelId,
                 jpegFile = snapshot,
                 width = width,
                 height = height,
